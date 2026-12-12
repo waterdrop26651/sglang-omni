@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: Apache-2.0
+"""NexTick's per-step decoding rule and its choice of when to decide next."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+# Decision windows end on the encoder's 160 ms chunk grid.
+GRID_SECONDS = 0.16
+
+
+@dataclass(frozen=True, kw_only=True)
+class DecodingRule:
+    chunk_eos_threshold: float
+    # The first step of a decision also multiplies the first-step P(<|chunk_eos|>) of up to this many preceding silent decisions.
+    silent_run_decisions: int
+    max_text_tokens: int
+    max_tool_call_tokens: int
+
+
+def stays_silent(
+    first_step_probability: float,
+    silent_run_probabilities: Sequence[float],
+    rule: DecodingRule,
+) -> bool:
+    """Whether a decision's first step closes it without speaking.
+
+    silent_run_probabilities are the first-step P(<|chunk_eos|>) of the silent decisions right before it, oldest first.
+    """
+    run_length = min(rule.silent_run_decisions, len(silent_run_probabilities))
+    probability = first_step_probability
+    for previous_probability in silent_run_probabilities[
+        len(silent_run_probabilities) - run_length :
+    ]:
+        probability *= previous_probability
+    return probability > rule.chunk_eos_threshold
+
+
+@dataclass(frozen=True, kw_only=True)
+class WindowRule:
+    window_seconds: tuple[float, ...]
+    floor_seconds: float
+    delay_budget_seconds: float
+
+
+def expected_lateness_seconds(
+    probabilities: Sequence[float], window_seconds: float, rule: WindowRule
+) -> float:
+    """Expected seconds a reply waits past the floor when the next decision comes after window_seconds."""
+    return sum(
+        probability * (window_seconds - max(safe_seconds, rule.floor_seconds))
+        for safe_seconds, probability in zip(
+            rule.window_seconds, probabilities, strict=True
+        )
+        if safe_seconds < window_seconds
+    )
+
+
+def choose_window_seconds(probabilities: Sequence[float], rule: WindowRule) -> float:
+    """The longest window whose expected lateness stays within the budget."""
+    chosen_seconds = rule.floor_seconds
+    for window_seconds in rule.window_seconds:
+        if window_seconds >= rule.floor_seconds - 1e-9 and (
+            expected_lateness_seconds(probabilities, window_seconds, rule)
+            <= rule.delay_budget_seconds + 1e-12
+        ):
+            chosen_seconds = window_seconds
+        else:
+            pass
+    return chosen_seconds
+
+
+def window_end_seconds(
+    start_seconds: float,
+    window_seconds: float,
+    floor_seconds: float,
+    stream_end_seconds: float,
+    wake_times_seconds: Sequence[float],
+) -> tuple[float, bool]:
+    """End of a window and whether a wake cut it short.
+
+    A wake inside a window longer than the floor (user speech onset, arriving input) ends it at the first grid boundary after the wake.
+    """
+    end_seconds = min(start_seconds + window_seconds, stream_end_seconds)
+    if abs(window_seconds - floor_seconds) < 1e-9:
+        return end_seconds, False
+    else:
+        pass
+    wakes = [
+        wake_seconds
+        for wake_seconds in wake_times_seconds
+        if start_seconds < wake_seconds < end_seconds
+    ]
+    if not wakes:
+        return end_seconds, False
+    else:
+        pass
+    grid_steps = int((min(wakes) - start_seconds) / GRID_SECONDS + 1e-9) + 1
+    return min(start_seconds + grid_steps * GRID_SECONDS, stream_end_seconds), True

@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Turn one NexTick decision into a native session request and its outputs back into a stage payload."""
+
+from __future__ import annotations
+
+from array import array
+from dataclasses import asdict, dataclass, field
+
+import torch
+from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.sampling.sampling_params import SamplingParams
+
+from sglang_omni.models.nextick.bundle import NexTickBundle
+from sglang_omni.proto.request import OmniRequest, StagePayload
+from sglang_omni.proto.session import SessionIdentity, TimedChunk
+from sglang_omni.scheduling.sglang_backend.ar_session import ARSessionAdapter
+from sglang_omni.scheduling.sglang_backend.request_data import (
+    EmbeddingSpan,
+    SGLangARRequestData,
+)
+
+
+@dataclass
+class NexTickSessionState:
+    is_prompt_pending: bool = True
+    # First-step P(<|chunk_eos|>) of the silent decisions since the model last spoke, oldest first.
+    silent_run_probabilities: list[float] = field(default_factory=list)
+
+
+@dataclass(frozen=True, kw_only=True)
+class NexTickStep:
+    eos_probability: float
+    text_token_id: int
+    # What the decoding rule picked; token_id differs from it only under teacher forcing.
+    model_token_id: int
+    token_id: int
+    window_logits: list[float]
+
+
+@dataclass
+class NexTickDecisionRequestData(SGLangARRequestData):
+    session_state: NexTickSessionState = field(default_factory=NexTickSessionState)
+    # Teacher forcing: the tokens this decision emits, whatever the logits say; <|chunk_eos|> follows them.
+    forced_token_ids: list[int] | None = None
+    steps: list[NexTickStep] = field(default_factory=list)
+    text_token_count: int = 0
+    # Tokens of the open tool call, None outside one.
+    tool_call_length: int | None = None
+    is_cap_reached: bool = False
+
+
+class NexTickThinkerAdapter(ARSessionAdapter):
+    """One request per decision: the system prompt on the first, then the decision's frames and text input."""
+
+    def __init__(self, bundle: NexTickBundle, vocab_size: int) -> None:
+        self.bundle = bundle
+        self.vocab_size = vocab_size
+        self.states: dict[SessionIdentity, NexTickSessionState] = {}
+
+    def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
+        self.states[session_identity] = NexTickSessionState()
+
+    def close(self, session_identity: SessionIdentity) -> None:
+        self.states.pop(session_identity)
+
+    def build(
+        self,
+        session_identity: SessionIdentity,
+        chunk: TimedChunk,
+        payload: StagePayload,
+    ) -> NexTickDecisionRequestData:
+        state = self.states[session_identity]
+        frames: torch.Tensor = payload.data["frames"]
+        text_ids: list[int] = payload.data["text_ids"]
+        prompt_ids = list(payload.data["prompt_ids"]) if state.is_prompt_pending else []
+        state.is_prompt_pending = False
+        # Span rows replace these placeholder ids; the previous decision's <|chunk_eos|> is the session's last output and comes first.
+        token_ids = [
+            *prompt_ids,
+            *[self.bundle.token_ids.pad] * frames.shape[0],
+            *text_ids,
+        ]
+        spans = (
+            [
+                EmbeddingSpan(
+                    start=len(prompt_ids),
+                    end=len(prompt_ids) + frames.shape[0],
+                    input_embeds=frames,
+                )
+            ]
+            if frames.shape[0]
+            else []
+        )
+        decoding = self.bundle.decoding
+        max_new_tokens = decoding.max_text_tokens + decoding.max_tool_call_tokens + 2
+        sampling_params = SamplingParams(
+            temperature=0,
+            top_k=1,
+            max_new_tokens=max_new_tokens,
+            stop_token_ids={self.bundle.token_ids.chunk_eos},
+            no_stop_trim=True,
+            skip_special_tokens=False,
+        )
+        sampling_params.normalize(None)
+        request = Req(
+            payload.request_id,
+            "",
+            array("q", token_ids),
+            sampling_params,
+            vocab_size=self.vocab_size,
+        )
+        # No tokenizer: its eos is <|turn_eos|>, which NexTick emits as text and must not end a decision.
+        request.tokenizer = None
+        return NexTickDecisionRequestData(
+            req=request,
+            input_ids=torch.tensor(token_ids),
+            max_new_tokens=max_new_tokens,
+            stage_payload=payload,
+            unit_embedding_spans=spans,
+            session_state=state,
+            forced_token_ids=payload.data.get("forced_token_ids"),
+        )
+
+    def result(
+        self,
+        session_identity: SessionIdentity,
+        request_data: NexTickDecisionRequestData,
+    ) -> StagePayload:
+        chunk_eos = self.bundle.token_ids.chunk_eos
+        token_ids = [
+            token_id for token_id in request_data.output_ids if token_id != chunk_eos
+        ]
+        state = request_data.session_state
+        first_step_probability = request_data.steps[0].eos_probability
+        if token_ids:
+            state.silent_run_probabilities.clear()
+        else:
+            state.silent_run_probabilities.append(first_step_probability)
+        window_probabilities = (
+            torch.tensor(request_data.steps[-1].window_logits).softmax(-1).tolist()
+        )
+        payload = request_data.stage_payload
+        return StagePayload(
+            payload.request_id,
+            payload.request,
+            {
+                "token_ids": token_ids,
+                "is_capped": request_data.is_cap_reached,
+                "window_probabilities": window_probabilities,
+                "steps": [asdict(step) for step in request_data.steps],
+            },
+        )

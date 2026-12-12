@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Read NexTick's exported bundle: token ids, decoding and window rules, prompts and the sampling mask."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+from safetensors.torch import load_file
+
+from sglang_omni.models.nextick.decision import DecodingRule, WindowRule
+
+
+@dataclass(frozen=True, kw_only=True)
+class NexTickTokenIds:
+    chunk_eos: int
+    turn_eos: int
+    pad: int
+    tool_call_start: int
+    tool_call_end: int
+    # One LM-head row per window, read at the step that picks <|chunk_eos|> and never sampled.
+    window: tuple[int, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class NexTickBundle:
+    llm_dir: Path
+    token_ids: NexTickTokenIds
+    decoding: DecodingRule
+    windows: WindowRule
+    prompt_ids: dict[str, list[int]]
+    # Tokens greedy decoding may pick: text, <|chunk_eos|> and <|turn_eos|>; no other special token or padded row.
+    allowed_tokens: torch.Tensor
+
+    @classmethod
+    def load(cls, bundle_dir: Path) -> NexTickBundle:
+        meta = json.loads((bundle_dir / "nextick.json").read_text())
+        token_ids = meta["token_ids"]
+        decoding = meta["decoding"]
+        schedule = meta["schedule"]
+        window_ms = meta["window_ms"]
+        if (
+            meta["window_readout_position"] != "pre_eos"
+            or not decoding["merge_eos_write"]
+        ):
+            raise ValueError(
+                "NexTick serving reads windows before <|chunk_eos|> and writes it with the next extend"
+            )
+        else:
+            pass
+        return cls(
+            llm_dir=bundle_dir / "llm",
+            token_ids=NexTickTokenIds(
+                chunk_eos=token_ids["chunk_eos"],
+                turn_eos=token_ids["turn_eos"],
+                pad=token_ids["pad"],
+                tool_call_start=token_ids["tool_call_start"],
+                tool_call_end=token_ids["tool_call_end"],
+                window=tuple(token_ids["window"]),
+            ),
+            decoding=DecodingRule(
+                chunk_eos_threshold=decoding["chunk_eos_threshold"],
+                silent_run_decisions=(decoding["speak_window_decisions"] or 1) - 1,
+                max_text_tokens=decoding["max_tokens_per_chunk"],
+                max_tool_call_tokens=decoding["max_tool_call_tokens"],
+            ),
+            windows=WindowRule(
+                window_seconds=tuple(ms / 1000 for ms in window_ms),
+                floor_seconds=(schedule["min_window_ms"] or window_ms[0]) / 1000,
+                delay_budget_seconds=schedule["delay_budget_ms"] / 1000,
+            ),
+            prompt_ids=meta["prompt_ids"],
+            allowed_tokens=load_file(bundle_dir / "allowed_tokens.safetensors")[
+                "allowed_tokens"
+            ],
+        )
