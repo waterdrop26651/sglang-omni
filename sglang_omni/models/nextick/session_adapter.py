@@ -30,6 +30,8 @@ class NexTickSessionState:
 @dataclass(frozen=True, kw_only=True)
 class NexTickStep:
     eos_probability: float
+    # The model's raw <|chunk_eos|> logit in its compute dtype; parity checks count its difference in bf16 ulps.
+    eos_logit: float
     text_token_id: int
     # What the decoding rule picked; token_id differs from it only under teacher forcing.
     model_token_id: int

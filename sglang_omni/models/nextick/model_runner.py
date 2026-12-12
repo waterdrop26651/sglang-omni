@@ -100,14 +100,22 @@ class NexTickThinkerModelRunner(ModelRunner):
         logits = logits_output.next_token_logits.float()
         assert logits.shape[-1] == self.allowed_tokens.shape[0], logits.shape
         window_logits = logits[:, self.window_token_ids].tolist()
+        eos_logits = logits[:, chunk_eos].tolist()
         allowed_logits = logits.masked_fill(~self.allowed_tokens, float("-inf"))
         eos_probabilities = allowed_logits.softmax(-1)[:, chunk_eos].tolist()
         allowed_logits[:, chunk_eos] = float("-inf")
         text_token_ids = allowed_logits.argmax(-1).tolist()
         token_ids = [
-            self.choose_token(request.data, eos_probability, text_token_id, row_window)
-            for request, eos_probability, text_token_id, row_window in zip(
-                requests, eos_probabilities, text_token_ids, window_logits, strict=True
+            self.choose_token(
+                request.data, eos_probability, eos_logit, text_token_id, row_window
+            )
+            for request, eos_probability, eos_logit, text_token_id, row_window in zip(
+                requests,
+                eos_probabilities,
+                eos_logits,
+                text_token_ids,
+                window_logits,
+                strict=True,
             )
         ]
         return torch.tensor(token_ids, dtype=torch.long, device=logits.device)
@@ -116,6 +124,7 @@ class NexTickThinkerModelRunner(ModelRunner):
         self,
         data: NexTickDecisionRequestData,
         eos_probability: float,
+        eos_logit: float,
         text_token_id: int,
         window_logits: list[float],
     ) -> int:
@@ -141,6 +150,7 @@ class NexTickThinkerModelRunner(ModelRunner):
         data.steps.append(
             NexTickStep(
                 eos_probability=eos_probability,
+                eos_logit=eos_logit,
                 text_token_id=text_token_id,
                 model_token_id=model_token_id,
                 token_id=token_id,

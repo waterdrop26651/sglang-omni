@@ -16,6 +16,7 @@ from sglang_omni.models.nextick.session_adapter import (
 
 CHUNK_EOS, TOOL_START, TOOL_END = 100, 101, 102
 WINDOW_LOGITS = [0.0] * 6
+EOS_LOGIT = 20.0
 
 
 def make_runner(
@@ -52,19 +53,20 @@ def make_runner(
 def test_first_step_uses_the_previous_silent_decision() -> None:
     runner = make_runner()
     alone = NexTickDecisionRequestData()
-    assert runner.choose_token(alone, 0.6, 7, WINDOW_LOGITS) == CHUNK_EOS
+    assert runner.choose_token(alone, 0.6, EOS_LOGIT, 7, WINDOW_LOGITS) == CHUNK_EOS
     after_silence = NexTickDecisionRequestData(
         session_state=NexTickSessionState(silent_run_probabilities=[0.7])
     )
     # 0.6 * 0.7 < 0.5: the pair votes to speak.
-    assert runner.choose_token(after_silence, 0.6, 7, WINDOW_LOGITS) == 7
+    assert runner.choose_token(after_silence, 0.6, EOS_LOGIT, 7, WINDOW_LOGITS) == 7
 
 
 def test_text_cap_closes_the_decision_one_step_later() -> None:
     runner = make_runner(max_text_tokens=3)
     data = NexTickDecisionRequestData()
     picked = [
-        runner.choose_token(data, 0.1, token, WINDOW_LOGITS) for token in (1, 2, 3, 4)
+        runner.choose_token(data, 0.1, EOS_LOGIT, token, WINDOW_LOGITS)
+        for token in (1, 2, 3, 4)
     ]
     assert picked == [1, 2, 3, CHUNK_EOS]
     assert data.is_cap_reached and len(data.steps) == 4
@@ -74,7 +76,7 @@ def test_tool_call_tokens_do_not_count_toward_the_text_cap() -> None:
     runner = make_runner(max_text_tokens=2, max_tool_call_tokens=10)
     data = NexTickDecisionRequestData()
     picked = [
-        runner.choose_token(data, 0.1, token, WINDOW_LOGITS)
+        runner.choose_token(data, 0.1, EOS_LOGIT, token, WINDOW_LOGITS)
         for token in (1, TOOL_START, 5, 6, TOOL_END, 2, 9)
     ]
     assert picked == [1, TOOL_START, 5, 6, TOOL_END, 2, CHUNK_EOS]
@@ -84,6 +86,6 @@ def test_tool_call_tokens_do_not_count_toward_the_text_cap() -> None:
 def test_teacher_forcing_records_the_rule_pick() -> None:
     runner = make_runner()
     data = NexTickDecisionRequestData(forced_token_ids=[5])
-    assert runner.choose_token(data, 0.9, 7, WINDOW_LOGITS) == 5
-    assert runner.choose_token(data, 0.1, 8, WINDOW_LOGITS) == CHUNK_EOS
+    assert runner.choose_token(data, 0.9, EOS_LOGIT, 7, WINDOW_LOGITS) == 5
+    assert runner.choose_token(data, 0.1, EOS_LOGIT, 8, WINDOW_LOGITS) == CHUNK_EOS
     assert [step.model_token_id for step in data.steps] == [CHUNK_EOS, 8]
