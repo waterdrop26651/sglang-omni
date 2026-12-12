@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -89,3 +90,25 @@ def test_teacher_forcing_records_the_rule_pick() -> None:
     assert runner.choose_token(data, 0.9, EOS_LOGIT, 7, WINDOW_LOGITS) == 5
     assert runner.choose_token(data, 0.1, EOS_LOGIT, 8, WINDOW_LOGITS) == CHUNK_EOS
     assert [step.model_token_id for step in data.steps] == [CHUNK_EOS, 8]
+
+
+def test_a_chunked_prompt_records_no_step() -> None:
+    runner = make_runner()
+    runner.allowed_tokens = runner.bundle.allowed_tokens
+    runner.window_token_ids = torch.tensor(runner.bundle.token_ids.window)
+    chunked, whole = object(), object()
+    requests = [
+        SimpleNamespace(data=NexTickDecisionRequestData(req=chunked)),
+        SimpleNamespace(data=NexTickDecisionRequestData(req=whole)),
+    ]
+    logits = torch.zeros(2, 120)
+    logits[:, 7] = 5.0
+    token_ids = runner.sample_next_token_ids(
+        SimpleNamespace(next_token_logits=logits),
+        None,
+        SimpleNamespace(chunked_req=chunked),
+        requests,
+    )
+    # The chunked row's token is discarded by the scheduler; only the whole prompt takes a step.
+    assert token_ids.tolist() == [CHUNK_EOS, 7]
+    assert [len(request.data.steps) for request in requests] == [0, 1]

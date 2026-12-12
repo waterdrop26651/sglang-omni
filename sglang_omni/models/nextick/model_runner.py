@@ -105,9 +105,15 @@ class NexTickThinkerModelRunner(ModelRunner):
         eos_probabilities = allowed_logits.softmax(-1)[:, chunk_eos].tolist()
         allowed_logits[:, chunk_eos] = float("-inf")
         text_token_ids = allowed_logits.argmax(-1).tolist()
+        # A prompt chunk before the last one samples a token the request discards; it must not count as a step.
+        chunked_request = schedule_batch.chunked_req
         token_ids = [
-            self.choose_token(
-                request.data, eos_probability, eos_logit, text_token_id, row_window
+            (
+                chunk_eos
+                if chunked_request is not None and request.data.req is chunked_request
+                else self.choose_token(
+                    request.data, eos_probability, eos_logit, text_token_id, row_window
+                )
             )
             for request, eos_probability, eos_logit, text_token_id, row_window in zip(
                 requests,
