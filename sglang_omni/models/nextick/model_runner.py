@@ -36,11 +36,11 @@ class NexTickThinkerModelRunner(ModelRunner):
         bundle: NexTickBundle,
     ) -> None:
         super().__init__(tp_worker, output_processor)
-        self.bundle = bundle
-        self.embed_tokens = self.model.get_input_embeddings()
-        self.allowed_tokens = bundle.allowed_tokens.to(self.device)
-        self.window_token_ids = torch.tensor(
-            bundle.token_ids.window, device=self.device
+        self.bundle: NexTickBundle = bundle
+        self.embed_tokens: torch.nn.Module = self.model.get_input_embeddings()
+        self.allowed_tokens: torch.Tensor = bundle.allowed_tokens.to(self.device)
+        self.window_token_ids: torch.Tensor = torch.tensor(
+            bundle.token_ids.window, dtype=torch.long, device=self.device
         )
 
     def custom_prefill_forward(
@@ -99,7 +99,10 @@ class NexTickThinkerModelRunner(ModelRunner):
         chunk_eos = self.bundle.token_ids.chunk_eos
         logits = logits_output.next_token_logits.float()
         assert logits.shape[-1] == self.allowed_tokens.shape[0], logits.shape
-        window_logits = logits[:, self.window_token_ids].tolist()
+        if self.window_token_ids.numel() == 0:
+            window_logits: list[list[float]] = [[] for _ in requests]
+        else:
+            window_logits = logits[:, self.window_token_ids].tolist()
         eos_logits = logits[:, chunk_eos].tolist()
         allowed_logits = logits.masked_fill(~self.allowed_tokens, float("-inf"))
         eos_probabilities = allowed_logits.softmax(-1)[:, chunk_eos].tolist()

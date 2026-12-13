@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import nullcontext
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from safetensors.torch import save_file
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
@@ -35,10 +38,13 @@ from sglang_omni.models.nextick.session_adapter import (
     NexTickThinkerAdapter,
 )
 from sglang_omni.models.nextick.thinker_stage import NexTickThinkerScheduler
+from sglang_omni.platforms import current_platform
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.scheduling.message import OutgoingMessage
 from sglang_omni.scheduling.sglang_backend.ar_session import ARSessionBridge
+from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
+from sglang_omni.scheduling.types import SchedulerRequest
 from tests.unit_test.fixtures.pipeline_fakes import DenseModelConfig
 
 CHUNK_EOS, TOOL_START, TOOL_END = 100, 101, 102
@@ -78,6 +84,102 @@ def make_runner(
         allowed_tokens=torch.ones(120, dtype=torch.bool),
     )
     return runner
+
+
+def write_fixed_bundle(bundle_dir: Path, base_milliseconds: int) -> None:
+    metadata = {
+        "window_ms": [],
+        "window_readout_position": None,
+        "token_ids": {
+            "chunk_eos": CHUNK_EOS,
+            "turn_eos": 103,
+            "pad": 104,
+            "tool_call_start": TOOL_START,
+            "tool_call_end": TOOL_END,
+            "window": [],
+        },
+        "decoding": {
+            "merge_eos_write": True,
+            "chunk_eos_threshold": 0.5,
+            "speak_window_decisions": 2,
+            "max_tokens_per_chunk": 3,
+            "max_tool_call_tokens": 4,
+        },
+        "schedule": {"base_ms": base_milliseconds},
+        "prompt_ids": {"aqa": [1, 2]},
+    }
+    (bundle_dir / "nextick.json").write_text(json.dumps(metadata))
+    allowed_tokens = torch.zeros(120, dtype=torch.bool)
+    allowed_tokens[[7, 8, CHUNK_EOS, 103]] = True
+    save_file(
+        {"allowed_tokens": allowed_tokens}, bundle_dir / "allowed_tokens.safetensors"
+    )
+
+
+@pytest.mark.parametrize(
+    ("base_milliseconds", "interval_seconds"), [(160, 0.16), (640, 0.64)]
+)
+def test_load_fixed_interval_bundle(
+    tmp_path: Path, base_milliseconds: int, interval_seconds: float
+) -> None:
+    write_fixed_bundle(tmp_path, base_milliseconds)
+    bundle = NexTickBundle.load(tmp_path)
+    assert bundle.token_ids.window == ()
+    assert bundle.windows == WindowRule(
+        window_seconds=(), floor_seconds=interval_seconds, delay_budget_seconds=0.0
+    )
+    assert bundle.speech_onsets == SpeechOnsetRule(
+        frame_seconds=0.08, speech_dbfs=-40.0, speech_frames=2
+    )
+
+
+def test_reject_window_tokens_without_intervals(tmp_path: Path) -> None:
+    write_fixed_bundle(tmp_path, 640)
+    path = tmp_path / "nextick.json"
+    metadata = json.loads(path.read_text())
+    metadata["token_ids"]["window"] = [110]
+    path.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match="window token"):
+        NexTickBundle.load(tmp_path)
+
+
+@pytest.mark.parametrize("base_milliseconds", [0, -160])
+def test_reject_nonpositive_fixed_interval(
+    tmp_path: Path, base_milliseconds: int
+) -> None:
+    write_fixed_bundle(tmp_path, base_milliseconds)
+    with pytest.raises(ValueError, match="base_ms"):
+        NexTickBundle.load(tmp_path)
+
+
+def test_sampling_without_window_tokens(tmp_path: Path) -> None:
+    write_fixed_bundle(tmp_path, 160)
+    bundle = NexTickBundle.load(tmp_path)
+    with patch.object(current_platform, "get_device", return_value=torch.device("cpu")):
+        runner = NexTickThinkerModelRunner(
+            Mock(gpu_id=0), SGLangOutputProcessor(), bundle
+        )
+    assert runner.window_token_ids.dtype == torch.long
+    assert runner.window_token_ids.numel() == 0
+    decisions = [NexTickDecisionRequestData(), NexTickDecisionRequestData()]
+    requests = [
+        SchedulerRequest(request_id=str(index), data=decision)
+        for index, decision in enumerate(decisions)
+    ]
+    logits = torch.zeros(2, 120)
+    logits[:, 9] = 100.0
+    logits[0, CHUNK_EOS] = 2.0
+    # EOS has the highest allowed logit on both rows, but only the first clears the threshold.
+    logits[1, CHUNK_EOS] = 0.2
+    logits[1, 7] = 0.1
+    tokens = runner.sample_next_token_ids(
+        LogitsProcessorOutput(next_token_logits=logits),
+        None,
+        ScheduleBatch(reqs=[]),
+        requests,
+    )
+    assert tokens.tolist() == [CHUNK_EOS, 7]
+    assert [decision.steps[0].window_logits for decision in decisions] == [[], []]
 
 
 def test_first_step_uses_the_previous_silent_decision() -> None:
@@ -122,20 +224,41 @@ def test_teacher_forcing_records_the_rule_pick() -> None:
 
 
 @pytest.mark.parametrize(
-    ("fixed_window_seconds", "generation_units", "expected_window_seconds"),
+    (
+        "base_milliseconds",
+        "fixed_window_seconds",
+        "speech_units",
+        "generation_units",
+        "expected_window_seconds",
+    ),
     [
-        (0.16, [1, 2, 3, 4], 0.16),
-        (0.32, [2, 4], 0.32),
-        (None, [1], 5.12),
+        (None, 0.16, [], [1, 2, 3, 4], 0.16),
+        (None, 0.32, [], [2, 4], 0.32),
+        (None, None, [], [1], 5.12),
+        (None, None, [2], [1, 3], 5.12),
+        (None, 0.64, [1, 2], [4], 0.64),
+        (640, None, [1, 2], [4], 0.64),
+        (160, 0.64, [1, 2], [4], 0.64),
     ],
 )
-def test_decision_schedule_with_long_window_logits(
+def test_only_adaptive_windows_wake_on_speech(
+    tmp_path: Path,
+    base_milliseconds: int | None,
     fixed_window_seconds: float | None,
+    speech_units: list[int],
     generation_units: list[int],
     expected_window_seconds: float,
 ) -> None:
-    """Fixed windows govern the first and subsequent decisions even when the model favors its longest window."""
+    """Speech previously cut a fixed 640 ms window short and split its audio across decisions."""
     runner = make_runner()
+    if base_milliseconds is None:
+        window_logits = [0.0] * 5 + [20.0]
+        expected_probabilities = [0.0] * 5 + [1.0]
+    else:
+        write_fixed_bundle(tmp_path, base_milliseconds)
+        runner.bundle = NexTickBundle.load(tmp_path)
+        window_logits = []
+        expected_probabilities = []
     adapter = NexTickThinkerAdapter(
         runner.bundle,
         vocab_size=120,
@@ -145,9 +268,12 @@ def test_decision_schedule_with_long_window_logits(
     identity = SessionIdentity("schedule")
     request = OmniRequest(None)
     adapter.open(identity, request)
-    window_logits = [0.0] * 5 + [20.0]
+    frames = torch.arange(64, dtype=torch.float32).reshape(8, 8)
+    consumed_frames = 0
     with get_context().override_server_args(page_size=1):
         for sequence in range(4):
+            unit_number = sequence + 1
+            end_frame = unit_number * 2
             chunk = TimedChunk(
                 "audio", sequence * 160, 160, sequence, b"", format="pcm16"
             )
@@ -155,27 +281,36 @@ def test_decision_schedule_with_long_window_logits(
                 request_id=f"unit-{sequence}",
                 request=request,
                 data={
-                    "frames": torch.zeros(2, 8),
-                    "unit_end_seconds": (sequence + 1) * 0.16,
-                    "speech_flags": [False, False],
+                    "frames": frames[end_frame - 2 : end_frame],
+                    "unit_end_seconds": unit_number * 0.16,
+                    "speech_flags": [unit_number in speech_units] * 2,
                     "is_last": False,
                 },
             )
             preparation = adapter.prepare_unit(identity, chunk, payload)
             assert preparation.bypass_generation == (
-                sequence + 1 not in generation_units
+                unit_number not in generation_units
             )
+            if fixed_window_seconds is not None or base_milliseconds is not None:
+                assert not adapter.states[identity].onset_seconds
+            else:
+                pass
             if preparation.bypass_generation:
                 continue
             else:
                 decision = adapter.build(identity, chunk, payload)
+            (span,) = decision.unit_embedding_spans
+            torch.testing.assert_close(
+                span.input_embeds, frames[consumed_frames:end_frame]
+            )
+            consumed_frames = end_frame
             decision.output_ids.append(
                 runner.choose_token(decision, 0.99, EOS_LOGIT, 7, window_logits)
             )
             record = adapter.close_decision(decision)
             assert record["window_seconds"] == expected_window_seconds
             assert record["window_probabilities"] == pytest.approx(
-                [0.0] * 5 + [1.0], abs=1e-7
+                expected_probabilities, abs=1e-7
             )
     adapter.close(identity)
 

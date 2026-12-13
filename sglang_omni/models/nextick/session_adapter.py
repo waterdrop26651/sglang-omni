@@ -101,46 +101,60 @@ class NexTickThinkerAdapter(ARSessionAdapter):
     def close(self, session_identity: SessionIdentity) -> None:
         self.states.pop(session_identity)
 
+    def fixed_interval_seconds(self) -> float | None:
+        """An explicit interval takes precedence over a bundle's native schedule."""
+        if self.fixed_window_seconds is not None:
+            return self.fixed_window_seconds
+        elif not self.bundle.windows.window_seconds:
+            return self.bundle.windows.floor_seconds
+        else:
+            return None
+
     def prepare_unit(
         self,
         session_identity: SessionIdentity,
         chunk: TimedChunk,
         payload: StagePayload,
     ) -> ARSessionPreparation:
-        """Queue a streamed unit's frames; generate only at the end of its window, or at a wake that cuts the window short."""
+        """Queue frames until the window ends. Speech can wake only an adaptive window."""
         if "unit_end_seconds" not in payload.data:
             return ARSessionPreparation()
         else:
             pass
         state = self.states[session_identity]
         unit_end_seconds: float = payload.data["unit_end_seconds"]
-        speech_flags: list[bool] = payload.data["speech_flags"]
-        onset_rule = self.bundle.speech_onsets
         state.queued_frames.append(payload.data["frames"])
-        for is_speech in speech_flags:
-            state.speech_frame_count += 1
-            state.speech_run_frames = state.speech_run_frames + 1 if is_speech else 0
-            if state.speech_run_frames == onset_rule.speech_frames:
-                # The replay's own arithmetic: an onset at a window's start can round just past it and cut that window.
-                state.onset_seconds.append(
-                    state.speech_frame_count * onset_rule.frame_seconds
-                )
-            else:
-                pass
-        windows = self.bundle.windows
-        if self.fixed_window_seconds is not None:
-            window_seconds = self.fixed_window_seconds
-        elif state.window_seconds is None:
-            window_seconds = windows.floor_seconds
+        fixed_seconds = self.fixed_interval_seconds()
+        if fixed_seconds is not None:
+            end_seconds = state.window_start_seconds + fixed_seconds
         else:
-            window_seconds = state.window_seconds
-        end_seconds, _ = window_end_seconds(
-            state.window_start_seconds,
-            window_seconds,
-            windows.floor_seconds,
-            float("inf"),
-            state.onset_seconds,
-        )
+            speech_flags: list[bool] = payload.data["speech_flags"]
+            onset_rule = self.bundle.speech_onsets
+            for is_speech in speech_flags:
+                state.speech_frame_count += 1
+                state.speech_run_frames = (
+                    state.speech_run_frames + 1 if is_speech else 0
+                )
+                if state.speech_run_frames == onset_rule.speech_frames:
+                    # The replay's own arithmetic: an onset at a window's start can round just past it and cut that window.
+                    state.onset_seconds.append(
+                        state.speech_frame_count * onset_rule.frame_seconds
+                    )
+                else:
+                    pass
+            windows = self.bundle.windows
+            window_seconds = (
+                windows.floor_seconds
+                if state.window_seconds is None
+                else state.window_seconds
+            )
+            end_seconds, _ = window_end_seconds(
+                state.window_start_seconds,
+                window_seconds,
+                windows.floor_seconds,
+                float("inf"),
+                state.onset_seconds,
+            )
         if payload.data["is_last"] or unit_end_seconds >= end_seconds - 1e-9:
             return ARSessionPreparation()
         else:
@@ -242,12 +256,16 @@ class NexTickThinkerAdapter(ARSessionAdapter):
             state.silent_run_probabilities.clear()
         else:
             state.silent_run_probabilities.append(first_step_probability)
+        last_window_logits = request_data.steps[-1].window_logits
         window_probabilities = (
-            torch.tensor(request_data.steps[-1].window_logits).softmax(-1).tolist()
+            torch.tensor(last_window_logits).softmax(-1).tolist()
+            if last_window_logits
+            else []
         )
+        fixed_seconds = self.fixed_interval_seconds()
         state.window_seconds = (
-            self.fixed_window_seconds
-            if self.fixed_window_seconds is not None
+            fixed_seconds
+            if fixed_seconds is not None
             else choose_window_seconds(window_probabilities, self.bundle.windows)
         )
         request_data.decision_record = {
