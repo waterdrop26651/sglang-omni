@@ -19,6 +19,7 @@ from sglang_omni.models.nemotron3_5_asr.encoder_state_pool import (
     PooledAttentionCache,
     PooledPaddingCache,
 )
+from sglang_omni.platforms.device_graph import DeviceGraphBackend, ReplayableGraph
 from sglang_omni.vendor.nemotron3_5_asr.configuration_nemotron_asr_streaming import (
     NemotronAsrStreamingEncoderConfig,
 )
@@ -47,6 +48,7 @@ NEMO_LAYER_RENAMES = (
     (".self_attn.pos_bias_v", ".self_attn.bias_v"),
     (".conv.batch_norm.", ".conv.norm."),
 )
+GRAPH_WARMUP_STEPS = 3
 # What the encoder port assumes about the NeMo encoder; anything else is a different architecture.
 NEMO_ENCODER_CONTRACT = {
     "self_attention_model": "rel_pos",
@@ -246,13 +248,57 @@ class NexTickAudioStream:
     encoder_frames: list[torch.Tensor] = field(default_factory=list)
 
 
+@dataclass(kw_only=True)
+class CapturedChunkBatch:
+    mel_chunks: torch.Tensor
+    slot_ids: torch.Tensor
+    encoder_frames: torch.Tensor
+    projected_frames: torch.Tensor
+    graph: ReplayableGraph
+
+
 class NexTickAudioFrontend:
     """Streams sessions' audio into projected frames, batching every session whose next encoder chunk has the same shape."""
 
-    def __init__(self, audio_encoder: NexTickAudioEncoder, capacity_sessions: int) -> None:
+    @torch.inference_mode()
+    def __init__(
+        self,
+        audio_encoder: NexTickAudioEncoder,
+        capacity_sessions: int,
+        graph_backend: DeviceGraphBackend | None = None,
+        graph_batch_sizes: tuple[int, ...] = (),
+    ) -> None:
         self.audio_encoder = audio_encoder
-        self.pool = NemotronEncoderStatePool(EncoderPoolLayout.from_model(audio_encoder), capacity_sessions)
+        # One extra slot takes the padding rows of a captured batch larger than the sessions it runs.
+        self.pool = NemotronEncoderStatePool(EncoderPoolLayout.from_model(audio_encoder), capacity_sessions + 1)
+        self.padding_slot = self.pool.acquire()
         self.device = audio_encoder.mel_filterbank.device
+        self.captured_batches: dict[int, CapturedChunkBatch] = {}
+        if graph_backend is None:
+            return
+        else:
+            pass
+        device_module = torch.get_device_module(self.device)
+        graph_pool = graph_backend.graph_pool_handle()
+        capture_stream = device_module.Stream(device=self.device)
+        shape = audio_encoder.chunk_shape
+        mel_bins = audio_encoder.mel_filterbank.shape[-2]
+        for batch_size in sorted(graph_batch_sizes, reverse=True):
+            mel_chunks = torch.zeros(batch_size, shape.mel_frames, mel_bins, device=self.device)
+            slot_ids = torch.full((batch_size,), self.padding_slot.slot_id, device=self.device)
+            capture_stream.wait_stream(device_module.current_stream(self.device))
+            with device_module.stream(capture_stream):
+                for _ in range(GRAPH_WARMUP_STEPS):
+                    audio_encoder.project(encode_chunks(audio_encoder, mel_chunks, slot_ids, self.pool, is_first_chunk=False, is_last_chunk=False))
+            device_module.current_stream(self.device).wait_stream(capture_stream)
+            device_module.synchronize(self.device)
+            with graph_backend.capture(pool=graph_pool, stream=capture_stream, thread_local_errors=True) as graph:
+                encoder_frames = encode_chunks(audio_encoder, mel_chunks, slot_ids, self.pool, is_first_chunk=False, is_last_chunk=False)
+                projected_frames = audio_encoder.project(encoder_frames)
+            self.captured_batches[batch_size] = CapturedChunkBatch(
+                mel_chunks=mel_chunks, slot_ids=slot_ids, encoder_frames=encoder_frames, projected_frames=projected_frames, graph=graph
+            )
+        device_module.synchronize(self.device)
 
     def open(self) -> NexTickAudioStream:
         mel_bins = self.audio_encoder.mel_filterbank.shape[-2]
@@ -351,12 +397,13 @@ class NexTickAudioFrontend:
     def encode(self, streams: list[NexTickAudioStream]) -> list[torch.Tensor]:
         """Encodes every ready chunk of the streams, batching equal shapes; returns each stream's new projected frames."""
         new_frames: list[list[torch.Tensor]] = [[] for _ in streams]
+        shape = self.audio_encoder.chunk_shape
         while True:
             groups: dict[tuple[bool, bool, int], list[int]] = {}
             for index, stream in enumerate(streams):
                 chunk_mel_frames = self.next_chunk_mel_frames(stream)
                 if chunk_mel_frames:
-                    is_last_chunk = stream.is_finished and stream.pending_mel_frames.shape[0] < self.audio_encoder.chunk_shape.mel_frames
+                    is_last_chunk = stream.is_finished and stream.pending_mel_frames.shape[0] < shape.mel_frames
                     groups.setdefault((stream.encoded_chunks == 0, is_last_chunk, chunk_mel_frames), []).append(index)
                 else:
                     pass
@@ -365,20 +412,43 @@ class NexTickAudioFrontend:
             else:
                 pass
             for (is_first_chunk, is_last_chunk, chunk_mel_frames), indices in groups.items():
-                mel_chunks = torch.stack([streams[index].pending_mel_frames[:chunk_mel_frames] for index in indices])
-                slot_ids = torch.tensor([streams[index].slot.slot_id for index in indices], device=self.device)
-                encoder_frames = encode_chunks(
-                    self.audio_encoder, mel_chunks, slot_ids, self.pool, is_first_chunk=is_first_chunk, is_last_chunk=is_last_chunk
+                is_steady = not is_first_chunk and not is_last_chunk and chunk_mel_frames == shape.mel_frames
+                batch_size = max(self.captured_batches, default=0)
+                pieces = (
+                    [indices[start : start + batch_size] for start in range(0, len(indices), batch_size)]
+                    if is_steady and self.captured_batches
+                    else [indices]
                 )
-                for row, index in enumerate(indices):
-                    stream = streams[index]
-                    stream.pending_mel_frames = stream.pending_mel_frames[chunk_mel_frames:]
-                    stream.encoded_chunks += 1
-                    stream.slot.seen_frames += encoder_frames.shape[1]
-                    stream.encoder_frames.append(encoder_frames[row])
-                    new_frames[index].append(encoder_frames[row])
-        hidden_size = self.audio_encoder.encoder.config.hidden_size
+                for piece in pieces:
+                    mel_chunks = torch.stack([streams[index].pending_mel_frames[:chunk_mel_frames] for index in piece])
+                    slot_ids = torch.tensor([streams[index].slot.slot_id for index in piece], device=self.device)
+                    captured = (
+                        self.captured_batches[min(size for size in self.captured_batches if size >= len(piece))]
+                        if is_steady and self.captured_batches
+                        else None
+                    )
+                    if captured is None:
+                        encoder_frames = encode_chunks(
+                            self.audio_encoder, mel_chunks, slot_ids, self.pool, is_first_chunk=is_first_chunk, is_last_chunk=is_last_chunk
+                        )
+                        projected_frames = self.audio_encoder.project(encoder_frames)
+                    else:
+                        captured.mel_chunks[: len(piece)].copy_(mel_chunks)
+                        captured.slot_ids.fill_(self.padding_slot.slot_id)
+                        captured.slot_ids[: len(piece)].copy_(slot_ids)
+                        captured.graph.replay()
+                        # The next replay overwrites the graph's outputs.
+                        encoder_frames = captured.encoder_frames[: len(piece)].clone()
+                        projected_frames = captured.projected_frames[: len(piece)].clone()
+                    for row, index in enumerate(piece):
+                        stream = streams[index]
+                        stream.pending_mel_frames = stream.pending_mel_frames[chunk_mel_frames:]
+                        stream.encoded_chunks += 1
+                        stream.slot.seen_frames += encoder_frames.shape[1]
+                        stream.encoder_frames.append(encoder_frames[row])
+                        new_frames[index].append(projected_frames[row])
+        output_size = self.audio_encoder.projector[-1].weight.shape[0]
         return [
-            self.audio_encoder.project(torch.cat(frames) if frames else torch.empty(0, hidden_size, device=self.device))
+            torch.cat(frames) if frames else torch.empty(0, output_size, device=self.device, dtype=self.audio_encoder.projector[-1].weight.dtype)
             for frames in new_frames
         ]
