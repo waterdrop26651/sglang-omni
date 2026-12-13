@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from sglang.srt.managers.schedule_batch import FINISH_LENGTH, ReqKvInfo, ScheduleBatch
+from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -35,8 +35,8 @@ from sglang_omni.models.nextick.session_adapter import (
     NexTickThinkerAdapter,
 )
 from sglang_omni.models.nextick.thinker_stage import NexTickThinkerScheduler
-from sglang_omni.proto.request import StagePayload
-from sglang_omni.proto.session import SessionIdentity
+from sglang_omni.proto.request import OmniRequest, StagePayload
+from sglang_omni.proto.session import SessionIdentity, TimedChunk
 from sglang_omni.scheduling.message import OutgoingMessage
 from sglang_omni.scheduling.sglang_backend.ar_session import ARSessionBridge
 from tests.unit_test.fixtures.pipeline_fakes import DenseModelConfig
@@ -121,11 +121,70 @@ def test_teacher_forcing_records_the_rule_pick() -> None:
     assert [step.model_token_id for step in data.steps] == [CHUNK_EOS, 8]
 
 
+@pytest.mark.parametrize(
+    ("fixed_window_seconds", "generation_units", "expected_window_seconds"),
+    [
+        (0.16, [1, 2, 3, 4], 0.16),
+        (0.32, [2, 4], 0.32),
+        (None, [1], 5.12),
+    ],
+)
+def test_decision_schedule_with_long_window_logits(
+    fixed_window_seconds: float | None,
+    generation_units: list[int],
+    expected_window_seconds: float,
+) -> None:
+    """Fixed windows govern the first and subsequent decisions even when the model favors its longest window."""
+    runner = make_runner()
+    adapter = NexTickThinkerAdapter(
+        runner.bundle,
+        vocab_size=120,
+        prompt_ids=[1, 2],
+        fixed_window_seconds=fixed_window_seconds,
+    )
+    identity = SessionIdentity("schedule")
+    request = OmniRequest(None)
+    adapter.open(identity, request)
+    window_logits = [0.0] * 5 + [20.0]
+    with get_context().override_server_args(page_size=1):
+        for sequence in range(4):
+            chunk = TimedChunk(
+                "audio", sequence * 160, 160, sequence, b"", format="pcm16"
+            )
+            payload = StagePayload(
+                request_id=f"unit-{sequence}",
+                request=request,
+                data={
+                    "frames": torch.zeros(2, 8),
+                    "unit_end_seconds": (sequence + 1) * 0.16,
+                    "speech_flags": [False, False],
+                    "is_last": False,
+                },
+            )
+            preparation = adapter.prepare_unit(identity, chunk, payload)
+            assert preparation.bypass_generation == (
+                sequence + 1 not in generation_units
+            )
+            if preparation.bypass_generation:
+                continue
+            else:
+                decision = adapter.build(identity, chunk, payload)
+            decision.output_ids.append(
+                runner.choose_token(decision, 0.99, EOS_LOGIT, 7, window_logits)
+            )
+            record = adapter.close_decision(decision)
+            assert record["window_seconds"] == expected_window_seconds
+            assert record["window_probabilities"] == pytest.approx(
+                [0.0] * 5 + [1.0], abs=1e-7
+            )
+    adapter.close(identity)
+
+
 @pytest.mark.parametrize("fail_decision", [False, True])
 def test_thinker_warmup_releases_session_and_retained_tokens(
     fail_decision: bool,
 ) -> None:
-    """A failed or completed warmup must leave the full KV pool and outbox available to the first session."""
+    """Silent prefill used to skip decode warmup and leave its compilation to the first spoken token."""
     runner = make_runner()
     runner.embed_tokens = torch.nn.Embedding(120, 8, dtype=torch.bfloat16)
     adapter = NexTickThinkerAdapter(runner.bundle, vocab_size=120, prompt_ids=[1, 2])
@@ -143,7 +202,6 @@ def test_thinker_warmup_releases_session_and_retained_tokens(
     identity = SessionIdentity("warmup")
     prefill = ScheduleBatch(reqs=[], batch_is_full=False)
     decode = ScheduleBatch(reqs=[], batch_is_full=False)
-    batch_result = GenerationBatchResult()
 
     def admit(payloads: list[StagePayload]) -> None:
         (payload,) = payloads
@@ -152,6 +210,8 @@ def test_thinker_warmup_releases_session_and_retained_tokens(
         assert payload.data["unit_end_seconds"] == 0.16
         assert payload.data["speech_flags"] == [False, False]
         assert payload.data["is_last"]
+        assert payload.data["forced_token_ids"] == [runner.bundle.token_ids.pad]
+        assert runner.bundle.token_ids.pad != CHUNK_EOS
         decision = scheduler.run_request_builder(payload, "thinker")
         assert isinstance(decision, NexTickDecisionRequestData)
         (span,) = decision.unit_embedding_spans
@@ -159,27 +219,47 @@ def test_thinker_warmup_releases_session_and_retained_tokens(
             span.input_embeds, torch.zeros(2, 8, dtype=torch.bfloat16)
         )
         bridge.create_session_request(payload, decision)
+        decision.req.omni_data = decision
         prefill.reqs.append(decision.req)
-        decode.reqs.append(decision.req)
+
+    def sample(batch: ScheduleBatch) -> GenerationBatchResult:
+        (request,) = batch.reqs
+        decision = request.omni_data
+        assert isinstance(decision, NexTickDecisionRequestData)
+        probability = 0.99 if batch is prefill else 0.1
+        token = runner.choose_token(decision, probability, EOS_LOGIT, 7, WINDOW_LOGITS)
+        assert not decision.is_cap_reached
+        return GenerationBatchResult(next_token_ids=torch.tensor([token]))
 
     def finish(batch: ScheduleBatch, result: GenerationBatchResult) -> None:
         assert batch is scheduler.cur_batch
-        assert result is batch_result
+        (request,) = batch.reqs
+        assert isinstance(result.next_token_ids, torch.Tensor)
+        request.output_ids.append(result.next_token_ids.item())
+        request.update_finish_state()
         if batch is prefill:
+            assert not request.finished()
+            assert request.output_ids[-1] == runner.bundle.token_ids.pad
+            decode.reqs.append(request)
             return
         else:
             assert batch is decode and scheduler.last_batch is prefill
-        (request,) = batch.reqs
-        request.finished_reason = FINISH_LENGTH(length=1)
+            assert request.finished() and request.output_ids[-1] == CHUNK_EOS
         scheduler.session_controller.get(identity.id).finish_req(request)
         bridge.complete(request.rid)
-        # The finished decision retains its prompt until the native streaming session closes.
+        # The session retains the prompt and decoded pad, leaving the chunk EOS for the next extend.
+        retained_tokens = len(request.origin_input_ids) + 1
         (row,) = scheduler.req_to_token_pool.alloc_rows(1)
         scheduler.req_to_token_pool.write(
-            (row, slice(0, 4)), scheduler.token_to_kv_pool_allocator.alloc(4)
+            (row, slice(0, retained_tokens)),
+            scheduler.token_to_kv_pool_allocator.alloc(retained_tokens),
         )
         scheduler.tree_cache.session.slots[identity.id] = SessionSlot(
-            kv=ReqKvInfo(req_pool_idx=row, kv_committed_len=4, kv_allocated_len=4)
+            kv=ReqKvInfo(
+                req_pool_idx=row,
+                kv_committed_len=retained_tokens,
+                kv_allocated_len=retained_tokens,
+            )
         )
         if fail_decision:
             scheduler.outbox.put(
@@ -221,7 +301,7 @@ def test_thinker_warmup_releases_session_and_retained_tokens(
             patch.object(
                 scheduler, "get_next_batch_to_run", side_effect=[prefill, decode]
             ),
-            patch.object(scheduler, "run_batch", return_value=batch_result) as forward,
+            patch.object(scheduler, "run_batch", side_effect=sample) as forward,
             patch.object(scheduler, "process_batch_result", side_effect=finish),
             (
                 pytest.raises(RuntimeError, match="decision failed")

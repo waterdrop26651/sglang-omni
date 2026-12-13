@@ -350,8 +350,9 @@ def test_first_and_steady_push_share_one_stft(bundle_dir: Path, device: str) -> 
                 stream.pending_mel_frames,
             ):
                 assert tensor.untyped_storage().nbytes() == len(batched) * tensor.nbytes
+        # Batched and single cuBLAS products on CUDA differed by one bf16 ULP (0.00390625).
         torch.testing.assert_close(
-            frontend.encode(batched), frontend.encode(individual)
+            frontend.encode(batched), frontend.encode(individual), rtol=1e-2, atol=1e-2
         )
 
 
@@ -582,6 +583,13 @@ def test_queued_arrival_still_gathers_next_peer(bundle_dir: Path) -> None:
 
 def test_pipeline_load_order_and_audio_route() -> None:
     config = NexTickPipelineConfig(model_path="/tmp/dummy")
+    assert config.encoder_gather_window_ms == 25.0
+    assert config.stage_factory_kwargs("perception")["gather_window_ms"] == 25.0
+    assert config.fixed_window_ms is None
+    assert config.stage_factory_kwargs("thinker")["fixed_window_seconds"] is None
+    fixed = NexTickPipelineConfig(model_path="/tmp/dummy", fixed_window_ms=160.0)
+    thinker_kwargs = fixed.stage_factory_kwargs("thinker")
+    assert thinker_kwargs["fixed_window_seconds"] == pytest.approx(0.16)
     assert config.resolved_entry_stage == "perception"
     assert config.session_route() == ["perception", "thinker"]
     assert config.process_local_edges() == frozenset({("perception", "thinker")})

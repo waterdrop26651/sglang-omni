@@ -13,11 +13,12 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from transformers import PreTrainedTokenizerBase
 
 from sglang_omni.models.nextick.bundle import NexTickBundle
-from sglang_omni.models.nextick.decision import choose_window_seconds, window_end_seconds
+from sglang_omni.models.nextick.decision import (
+    choose_window_seconds,
+    window_end_seconds,
+)
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
-
-DECISION_FORMAT = "nextick.decision"
 from sglang_omni.scheduling.sglang_backend.ar_session import (
     ARSessionAdapter,
     ARSessionPreparation,
@@ -27,6 +28,8 @@ from sglang_omni.scheduling.sglang_backend.request_data import (
     SGLangARRequestData,
 )
 
+DECISION_FORMAT = "nextick.decision"
+
 
 @dataclass
 class NexTickSessionState:
@@ -35,7 +38,7 @@ class NexTickSessionState:
     silent_run_probabilities: list[float] = field(default_factory=list)
     # Streamed audio units: the open window, the frames heard in it and the user speech onsets that may cut it short.
     window_start_seconds: float = 0.0
-    # None until the first decision chooses one; the first window is the floor.
+    # The first adaptive window uses the floor until a decision chooses the next window.
     window_seconds: float | None = None
     queued_frames: list[torch.Tensor] = field(default_factory=list)
     speech_frame_count: int = 0
@@ -81,13 +84,15 @@ class NexTickThinkerAdapter(ARSessionAdapter):
         vocab_size: int,
         prompt_ids: list[int] | None = None,
         tokenizer: PreTrainedTokenizerBase | None = None,
+        fixed_window_seconds: float | None = None,
     ) -> None:
-        self.bundle = bundle
-        self.vocab_size = vocab_size
+        self.bundle: NexTickBundle = bundle
+        self.vocab_size: int = vocab_size
         # The system prompt streamed sessions open with; whole-decision payloads carry their own.
-        self.prompt_ids = prompt_ids
+        self.prompt_ids: list[int] | None = prompt_ids
         # Decodes a decision's text for streamed sessions; replay checks read token ids only.
-        self.tokenizer = tokenizer
+        self.tokenizer: PreTrainedTokenizerBase | None = tokenizer
+        self.fixed_window_seconds: float | None = fixed_window_seconds
         self.states: dict[SessionIdentity, NexTickSessionState] = {}
 
     def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
@@ -117,13 +122,24 @@ class NexTickThinkerAdapter(ARSessionAdapter):
             state.speech_run_frames = state.speech_run_frames + 1 if is_speech else 0
             if state.speech_run_frames == onset_rule.speech_frames:
                 # The replay's own arithmetic: an onset at a window's start can round just past it and cut that window.
-                state.onset_seconds.append(state.speech_frame_count * onset_rule.frame_seconds)
+                state.onset_seconds.append(
+                    state.speech_frame_count * onset_rule.frame_seconds
+                )
             else:
                 pass
         windows = self.bundle.windows
-        window_seconds = windows.floor_seconds if state.window_seconds is None else state.window_seconds
+        if self.fixed_window_seconds is not None:
+            window_seconds = self.fixed_window_seconds
+        elif state.window_seconds is None:
+            window_seconds = windows.floor_seconds
+        else:
+            window_seconds = state.window_seconds
         end_seconds, _ = window_end_seconds(
-            state.window_start_seconds, window_seconds, windows.floor_seconds, float("inf"), state.onset_seconds
+            state.window_start_seconds,
+            window_seconds,
+            windows.floor_seconds,
+            float("inf"),
+            state.onset_seconds,
         )
         if payload.data["is_last"] or unit_end_seconds >= end_seconds - 1e-9:
             return ARSessionPreparation()
@@ -142,16 +158,24 @@ class NexTickThinkerAdapter(ARSessionAdapter):
         if "unit_end_seconds" in payload.data:
             frames = torch.cat(state.queued_frames)
             text_ids: list[int] = []
-            assert self.prompt_ids is not None, "streamed sessions need the adapter's system prompt"
+            assert (
+                self.prompt_ids is not None
+            ), "streamed sessions need the adapter's system prompt"
             prompt_ids = list(self.prompt_ids) if state.is_prompt_pending else []
             state.queued_frames.clear()
             state.window_start_seconds = payload.data["unit_end_seconds"]
             # An onset counts for a window it falls strictly inside, so one at this boundary may still cut the next.
-            state.onset_seconds = [onset for onset in state.onset_seconds if onset > state.window_start_seconds]
+            state.onset_seconds = [
+                onset
+                for onset in state.onset_seconds
+                if onset > state.window_start_seconds
+            ]
         else:
             frames = payload.data["frames"]
             text_ids = payload.data["text_ids"]
-            prompt_ids = list(payload.data["prompt_ids"]) if state.is_prompt_pending else []
+            prompt_ids = (
+                list(payload.data["prompt_ids"]) if state.is_prompt_pending else []
+            )
         state.is_prompt_pending = False
         # Span rows replace these placeholder ids; the previous decision's <|chunk_eos|> is the session's last output and comes first.
         token_ids = [
@@ -200,7 +224,9 @@ class NexTickThinkerAdapter(ARSessionAdapter):
             forced_token_ids=payload.data.get("forced_token_ids"),
         )
 
-    def close_decision(self, request_data: NexTickDecisionRequestData) -> dict[str, object]:
+    def close_decision(
+        self, request_data: NexTickDecisionRequestData
+    ) -> dict[str, object]:
         """The decision's record; the first call also updates the session's silent run and next window."""
         if request_data.decision_record is not None:
             return request_data.decision_record
@@ -219,7 +245,11 @@ class NexTickThinkerAdapter(ARSessionAdapter):
         window_probabilities = (
             torch.tensor(request_data.steps[-1].window_logits).softmax(-1).tolist()
         )
-        state.window_seconds = choose_window_seconds(window_probabilities, self.bundle.windows)
+        state.window_seconds = (
+            self.fixed_window_seconds
+            if self.fixed_window_seconds is not None
+            else choose_window_seconds(window_probabilities, self.bundle.windows)
+        )
         request_data.decision_record = {
             "token_ids": token_ids,
             "is_capped": request_data.is_cap_reached,
@@ -256,4 +286,6 @@ class NexTickThinkerAdapter(ARSessionAdapter):
         request_data: NexTickDecisionRequestData,
     ) -> StagePayload:
         payload = request_data.stage_payload
-        return StagePayload(payload.request_id, payload.request, self.close_decision(request_data))
+        return StagePayload(
+            payload.request_id, payload.request, self.close_decision(request_data)
+        )

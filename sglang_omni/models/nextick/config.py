@@ -20,7 +20,7 @@ from sglang_omni.config.schema import (
 PREFIX = "sglang_omni.models.nextick"
 DEFAULT_MAX_SESSIONS = 16
 THINKER_MEMORY_FRACTION = 0.75
-ENCODER_GRAPH_BATCH_SIZES = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64]
+ENCODER_GRAPH_BATCH_SIZES = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 128]
 
 
 def stages() -> list[StageConfig]:
@@ -58,7 +58,8 @@ class NexTickPipelineConfig(PipelineConfig):
     max_sessions: int = Field(default=DEFAULT_MAX_SESSIONS, ge=1)
     # The system prompt sessions open with: "aqa" for spoken dialogue, "delegation" for tool calls.
     task: str = "aqa"
-    encoder_gather_window_ms: float = Field(default=0.0, ge=0.0)
+    encoder_gather_window_ms: float = Field(default=25.0, ge=0.0)
+    fixed_window_ms: float | None = Field(default=None, gt=0.0)
     entry_stage: str = "perception"
     stages: list[StageConfig] = Field(default_factory=stages)
     placement: PlacementConfig = Field(
@@ -81,6 +82,11 @@ class NexTickPipelineConfig(PipelineConfig):
         elif stage_name == "thinker":
             return {
                 "task": self.task,
+                "fixed_window_seconds": (
+                    None
+                    if self.fixed_window_ms is None
+                    else self.fixed_window_ms / 1000.0
+                ),
                 "server_args_overrides": {
                     "max_running_requests": self.max_sessions
                     + REQUEST_TO_TOKEN_SLOTS_RESERVED_FOR_RETAINED_KV
