@@ -25,10 +25,6 @@ from sglang_omni.models.nemotron3_5_asr.encoder import (
     NemotronStreamingEncoderGraphRunner,
     encode_pooled_streaming_batch,
 )
-from sglang_omni.models.nemotron3_5_asr.encoder_state_pool import (
-    EncoderPoolLayout,
-    NemotronEncoderStatePool,
-)
 from sglang_omni.models.nemotron3_5_asr.request_builders import (
     NEMOTRON_ASR_SAMPLE_RATE,
     Nemotron3_5ASRRequest,
@@ -42,6 +38,10 @@ from sglang_omni.models.weight_loader import resolve_dtype
 from sglang_omni.platforms import current_platform
 from sglang_omni.platforms.device_graph import DeviceGraphBackend
 from sglang_omni.proto.request import StagePayload
+from sglang_omni.scheduling.encoder_state_pool import (
+    EncoderPoolLayout,
+    NemotronEncoderStatePool,
+)
 from sglang_omni.utils.checkpoint import resolve_checkpoint
 from sglang_omni.utils.device import has_device_streams
 from sglang_omni.vendor.nemotron3_5_asr.configuration_nemotron3_5_asr import (

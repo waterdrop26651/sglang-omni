@@ -12,13 +12,13 @@ from types import ModuleType
 import torch
 from torch.nn import functional as F
 
-from sglang_omni.models.nemotron3_5_asr.encoder_state_pool import (
+from sglang_omni.platforms.device_graph import DeviceGraphBackend, ReplayableGraph
+from sglang_omni.scheduling.encoder_state_pool import (
     EncoderStateSlot,
     NemotronEncoderStatePool,
     PooledAttentionCache,
     PooledPaddingCache,
 )
-from sglang_omni.platforms.device_graph import DeviceGraphBackend, ReplayableGraph
 from sglang_omni.vendor.nemotron3_5_asr.modeling_nemotron3_5_asr import (
     Nemotron3_5AsrForRNNT,
 )

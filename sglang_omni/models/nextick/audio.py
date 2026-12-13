@@ -12,14 +12,18 @@ from safetensors.torch import load_file
 from torch import nn
 from torch.nn import functional as F
 
-from sglang_omni.models.nemotron3_5_asr.encoder_state_pool import (
+from sglang_omni.platforms.device_graph import (
+    DeviceGraphBackend,
+    DeviceGraphPool,
+    ReplayableGraph,
+)
+from sglang_omni.scheduling.encoder_state_pool import (
     EncoderPoolLayout,
     EncoderStateSlot,
     NemotronEncoderStatePool,
     PooledAttentionCache,
     PooledPaddingCache,
 )
-from sglang_omni.platforms.device_graph import DeviceGraphBackend, ReplayableGraph
 from sglang_omni.vendor.nemotron3_5_asr.configuration_nemotron_asr_streaming import (
     NemotronAsrStreamingEncoderConfig,
 )
@@ -343,6 +347,7 @@ class NexTickAudioFrontend:
         self.padding_slot: EncoderStateSlot = self.pool.acquire()
         self.device: torch.device = audio_encoder.mel_filterbank.device
         self.captured_batches: dict[int, CapturedChunkBatch] = {}
+        self.captured_first_batches: dict[int, CapturedChunkBatch] = {}
         if graph_backend is None:
             return
         else:
@@ -350,50 +355,75 @@ class NexTickAudioFrontend:
         device_module = torch.get_device_module(self.device)
         graph_pool = graph_backend.graph_pool_handle()
         capture_stream = device_module.Stream(device=self.device)
-        shape = audio_encoder.chunk_shape
-        mel_bins = audio_encoder.mel_filterbank.shape[-2]
         for batch_size in sorted(graph_batch_sizes, reverse=True):
-            mel_chunks = torch.zeros(
-                batch_size, shape.mel_frames, mel_bins, device=self.device
+            self.captured_batches[batch_size] = self.capture_batch(
+                batch_size,
+                graph_backend,
+                graph_pool,
+                capture_stream,
+                is_first_chunk=False,
             )
-            slot_ids = torch.full(
-                (batch_size,), self.padding_slot.slot_id, device=self.device
-            )
-            capture_stream.wait_stream(device_module.current_stream(self.device))
-            with device_module.stream(capture_stream):
-                for _ in range(GRAPH_WARMUP_STEPS):
-                    audio_encoder.project(
-                        encode_chunks(
-                            audio_encoder,
-                            mel_chunks,
-                            slot_ids,
-                            self.pool,
-                            is_first_chunk=False,
-                            is_last_chunk=False,
-                        )
-                    )
-            device_module.current_stream(self.device).wait_stream(capture_stream)
-            device_module.synchronize(self.device)
-            with graph_backend.capture(
-                pool=graph_pool, stream=capture_stream, thread_local_errors=True
-            ) as graph:
-                encoder_frames = encode_chunks(
-                    audio_encoder,
-                    mel_chunks,
-                    slot_ids,
-                    self.pool,
-                    is_first_chunk=False,
-                    is_last_chunk=False,
-                )
-                projected_frames = audio_encoder.project(encoder_frames)
-            self.captured_batches[batch_size] = CapturedChunkBatch(
-                mel_chunks=mel_chunks,
-                slot_ids=slot_ids,
-                encoder_frames=encoder_frames,
-                projected_frames=projected_frames,
-                graph=graph,
+            self.captured_first_batches[batch_size] = self.capture_batch(
+                batch_size,
+                graph_backend,
+                graph_pool,
+                capture_stream,
+                is_first_chunk=True,
             )
         device_module.synchronize(self.device)
+
+    def capture_batch(
+        self,
+        batch_size: int,
+        graph_backend: DeviceGraphBackend,
+        graph_pool: DeviceGraphPool,
+        capture_stream: torch.Stream,
+        *,
+        is_first_chunk: bool,
+    ) -> CapturedChunkBatch:
+        device_module = torch.get_device_module(self.device)
+        audio_encoder = self.audio_encoder
+        shape = audio_encoder.chunk_shape
+        mel_bins = audio_encoder.mel_filterbank.shape[-2]
+        mel_frames = shape.first_mel_frames if is_first_chunk else shape.mel_frames
+        mel_chunks = torch.zeros(batch_size, mel_frames, mel_bins, device=self.device)
+        slot_ids = torch.full(
+            (batch_size,), self.padding_slot.slot_id, device=self.device
+        )
+        capture_stream.wait_stream(device_module.current_stream(self.device))
+        with device_module.stream(capture_stream):
+            for _ in range(GRAPH_WARMUP_STEPS):
+                audio_encoder.project(
+                    encode_chunks(
+                        audio_encoder,
+                        mel_chunks,
+                        slot_ids,
+                        self.pool,
+                        is_first_chunk=is_first_chunk,
+                        is_last_chunk=False,
+                    )
+                )
+        device_module.current_stream(self.device).wait_stream(capture_stream)
+        device_module.synchronize(self.device)
+        with graph_backend.capture(
+            pool=graph_pool, stream=capture_stream, thread_local_errors=True
+        ) as graph:
+            encoder_frames = encode_chunks(
+                audio_encoder,
+                mel_chunks,
+                slot_ids,
+                self.pool,
+                is_first_chunk=is_first_chunk,
+                is_last_chunk=False,
+            )
+            projected_frames = audio_encoder.project(encoder_frames)
+        return CapturedChunkBatch(
+            mel_chunks=mel_chunks,
+            slot_ids=slot_ids,
+            encoder_frames=encoder_frames,
+            projected_frames=projected_frames,
+            graph=graph,
+        )
 
     def open(self) -> NexTickAudioStream:
         mel_bins = self.audio_encoder.mel_filterbank.shape[-2]
@@ -504,11 +534,16 @@ class NexTickAudioFrontend:
             tuple[int, int, int],
             list[tuple[NexTickAudioStream, torch.Tensor, torch.Tensor]],
         ] = {}
-        first_chunks: list[tuple[NexTickAudioStream, torch.Tensor]] = []
+        first_groups: dict[int, list[tuple[NexTickAudioStream, torch.Tensor]]] = {}
+        partial_starts: list[tuple[NexTickAudioStream, torch.Tensor]] = []
         for stream, samples in zip(streams, sample_chunks, strict=True):
             stream.validate_push(samples)
-            if stream.received_samples <= half_window or stream.previous_sample is None:
-                first_chunks.append((stream, samples))
+            if stream.received_samples == 0 and len(samples) > half_window:
+                first_groups.setdefault(len(samples), []).append((stream, samples))
+            elif (
+                stream.received_samples <= half_window or stream.previous_sample is None
+            ):
+                partial_starts.append((stream, samples))
             else:
                 offset = stream.emitted_mel_frames * hop_samples - stream.sample_offset
                 shape = (len(samples), stream.padded_samples.shape[0], offset)
@@ -516,8 +551,32 @@ class NexTickAudioFrontend:
                     (stream, samples, stream.previous_sample)
                 )
 
-        for stream, samples in first_chunks:
+        for stream, samples in partial_starts:
             self.push(stream, samples)
+        for chunk_length, first_group in first_groups.items():
+            ready_frames = (
+                half_window + chunk_length - audio_encoder.fft_size
+            ) // hop_samples + 1
+            if len(first_group) == 1 or ready_frames <= 0:
+                for stream, samples in first_group:
+                    self.push(stream, samples)
+                continue
+            else:
+                pass
+            first_streams, first_chunks = zip(*first_group, strict=True)
+            batch_samples = torch.stack(first_chunks).to(self.device, torch.float32)
+            emphasized = torch.cat(
+                (
+                    batch_samples[:, :1],
+                    batch_samples[:, 1:]
+                    - audio_encoder.preemphasis * batch_samples[:, :-1],
+                ),
+                dim=1,
+            )
+            left_reflection = emphasized[:, 1 : half_window + 1].flip(1)
+            padded = torch.cat((left_reflection, emphasized), dim=1)
+            self.append_mel_batch(first_streams, batch_samples, padded, 0, ready_frames)
+
         for (chunk_length, padded_length, offset), group in groups.items():
             ready_frames = (
                 padded_length + chunk_length - offset - audio_encoder.fft_size
@@ -536,23 +595,46 @@ class NexTickAudioFrontend:
             )
             history = torch.stack([stream.padded_samples for stream in group_streams])
             padded = torch.cat((history, emphasized), dim=1)
-            frames_batch = self.log_mel_batch(padded, offset, ready_frames)
+            self.append_mel_batch(
+                group_streams, batch_samples, padded, offset, ready_frames
+            )
 
-            for row, stream in enumerate(group_streams):
-                stream.previous_sample = batch_samples[row, -1:].clone()
-                stream.received_samples += chunk_length
-                stream.emitted_mel_frames += ready_frames
-                keep_from = stream.emitted_mel_frames * hop_samples
-                stream.padded_samples = padded[
-                    row, keep_from - stream.sample_offset :
-                ].clone()
-                stream.sample_offset = keep_from
-                if stream.pending_mel_frames.shape[0]:
-                    stream.pending_mel_frames = torch.cat(
-                        (stream.pending_mel_frames, frames_batch[row])
-                    )
-                else:
-                    stream.pending_mel_frames = frames_batch[row].clone()
+    def append_mel_batch(
+        self,
+        streams: tuple[NexTickAudioStream, ...],
+        batch_samples: torch.Tensor,
+        padded: torch.Tensor,
+        offset: int,
+        ready_frames: int,
+    ) -> None:
+        """Keep only the compact batch of tails and pending frames between pushes."""
+        frames_batch = self.log_mel_batch(padded, offset, ready_frames)
+        keep_relative = offset + ready_frames * self.audio_encoder.hop_samples
+        last_samples = batch_samples[:, -1:].clone().unbind(0)
+        kept_tails = padded[:, keep_relative:].clone().unbind(0)
+        pending = [stream.pending_mel_frames for stream in streams]
+        pending_count = pending[0].shape[0]
+        if not all(frames.shape[0] == pending_count for frames in pending):
+            updated_pending = tuple(
+                torch.cat((previous, frames)) if previous.shape[0] else frames.clone()
+                for previous, frames in zip(
+                    pending, frames_batch.unbind(0), strict=True
+                )
+            )
+        elif pending_count:
+            updated_pending = torch.cat(
+                (torch.stack(pending), frames_batch), dim=1
+            ).unbind(0)
+        else:
+            updated_pending = frames_batch.clone().unbind(0)
+
+        for row, stream in enumerate(streams):
+            stream.previous_sample = last_samples[row]
+            stream.received_samples += batch_samples.shape[1]
+            stream.emitted_mel_frames += ready_frames
+            stream.padded_samples = kept_tails[row]
+            stream.sample_offset += keep_relative
+            stream.pending_mel_frames = updated_pending[row]
 
     def finish(self, stream: NexTickAudioStream) -> None:
         """Ends the audio: the right reflection completes the last log-mel frames, and the next encode flushes the partial chunk."""
@@ -615,18 +697,21 @@ class NexTickAudioFrontend:
                 is_last_chunk,
                 chunk_mel_frames,
             ), indices in groups.items():
-                is_steady = (
-                    not is_first_chunk
-                    and not is_last_chunk
-                    and chunk_mel_frames == shape.mel_frames
-                )
-                batch_size = max(self.captured_batches, default=0)
+                if is_last_chunk:
+                    captured_batches = {}
+                elif is_first_chunk and chunk_mel_frames == shape.first_mel_frames:
+                    captured_batches = self.captured_first_batches
+                elif not is_first_chunk and chunk_mel_frames == shape.mel_frames:
+                    captured_batches = self.captured_batches
+                else:
+                    captured_batches = {}
+                batch_size = max(captured_batches, default=0)
                 pieces = (
                     [
                         indices[start : start + batch_size]
                         for start in range(0, len(indices), batch_size)
                     ]
-                    if is_steady and self.captured_batches
+                    if captured_batches
                     else [indices]
                 )
                 for piece in pieces:
@@ -641,14 +726,10 @@ class NexTickAudioFrontend:
                         device=self.device,
                     )
                     captured = (
-                        self.captured_batches[
-                            min(
-                                size
-                                for size in self.captured_batches
-                                if size >= len(piece)
-                            )
+                        captured_batches[
+                            min(size for size in captured_batches if size >= len(piece))
                         ]
-                        if is_steady and self.captured_batches
+                        if captured_batches
                         else None
                     )
                     if captured is None:

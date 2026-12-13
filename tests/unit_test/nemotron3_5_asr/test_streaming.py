@@ -12,10 +12,6 @@ import torch
 from numpy.typing import NDArray
 
 from sglang_omni.models.nemotron3_5_asr.decoder import Nemotron3_5ASRDecodeState
-from sglang_omni.models.nemotron3_5_asr.encoder_state_pool import (
-    EncoderPoolLayout,
-    NemotronEncoderStatePool,
-)
 from sglang_omni.models.nemotron3_5_asr.model_runner import (
     Nemotron3_5ASRModelRunner,
     Nemotron3_5ASRPreparedChunk,
@@ -27,6 +23,10 @@ from sglang_omni.models.nemotron3_5_asr.streaming import (
 )
 from sglang_omni.pipeline.stage.stream_queue import StreamItem
 from sglang_omni.proto.request import OmniRequest, StagePayload
+from sglang_omni.scheduling.encoder_state_pool import (
+    EncoderPoolLayout,
+    NemotronEncoderStatePool,
+)
 from sglang_omni.vendor.nemotron3_5_asr.configuration_nemotron3_5_asr import (
     Nemotron3_5AsrConfig,
 )

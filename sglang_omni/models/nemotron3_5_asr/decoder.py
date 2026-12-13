@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
-from sglang_omni.models.nemotron3_5_asr.encoder_state_pool import EncoderStateSlot
+from sglang_omni.scheduling.encoder_state_pool import EncoderStateSlot
 from sglang_omni.vendor.nemotron3_5_asr.generation_nemotron3_5_asr import (
     Nemotron3_5AsrRNNTDecoderCache,
 )

@@ -4,19 +4,36 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Protocol
 
 import torch
 from torch.nn import functional as F
 
 from sglang_omni.utils.device import has_device_streams
-from sglang_omni.vendor.nemotron3_5_asr.modeling_nemotron3_5_asr import (
-    Nemotron3_5AsrForRNNT,
+from sglang_omni.vendor.nemotron3_5_asr.configuration_nemotron_asr_streaming import (
+    NemotronAsrStreamingEncoderConfig,
 )
 from sglang_omni.vendor.nemotron3_5_asr.modeling_nemotron_asr_streaming import (
     NemotronAsrStreamingEncoderCausalConv1d,
     NemotronAsrStreamingEncoderCausalConv2D,
 )
+
+
+class EncoderPoolConfig(Protocol):
+    @property
+    def encoder_config(self) -> NemotronAsrStreamingEncoderConfig: ...
+
+
+class EncoderPoolModel(Protocol):
+    @property
+    def config(self) -> EncoderPoolConfig: ...
+
+    @property
+    def encoder(self) -> torch.nn.Module: ...
+
+    def parameters(self) -> Iterator[torch.nn.Parameter]: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -29,7 +46,7 @@ class EncoderPoolLayout:
     device: torch.device
 
     @classmethod
-    def from_model(cls, model: Nemotron3_5AsrForRNNT) -> EncoderPoolLayout:
+    def from_model(cls, model: EncoderPoolModel) -> EncoderPoolLayout:
         config = model.config.encoder_config
         model_parameter = next(model.parameters())
         history_frames = config.sliding_window - 1

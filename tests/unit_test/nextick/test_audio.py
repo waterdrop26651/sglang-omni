@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import queue
 import threading
+import time
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,12 +32,19 @@ from sglang_omni.models.nextick.config import NexTickPipelineConfig
 from sglang_omni.models.nextick.decision import SpeechOnsetRule
 from sglang_omni.models.nextick.perception_stage import (
     NexTickPerceptionHooks,
+    NexTickPerceptionScheduler,
     create_perception,
 )
 from sglang_omni.pipeline.mp_runner import resolve_same_process_targets
 from sglang_omni.platforms import current_platform
 from sglang_omni.proto.request import OmniRequest, StagePayload
-from sglang_omni.proto.session import SessionIdentity, TimedChunk
+from sglang_omni.proto.session import (
+    SESSION_METADATA_KEY,
+    SessionIdentity,
+    SessionOperation,
+    TimedChunk,
+)
+from sglang_omni.scheduling.message import IncomingMessage
 from sglang_omni.scheduling.session import SessionAppend, SessionContext
 from sglang_omni.vendor.nemotron3_5_asr.modeling_nemotron_asr_streaming import (
     NemotronAsrStreamingEncoder,
@@ -288,16 +299,84 @@ def test_push_batch_matches_individual_pushes(bundle_dir: Path, device: str) -> 
         assert stream.emitted_mel_frames == reference.emitted_mel_frames
         torch.testing.assert_close(stream.previous_sample, reference.previous_sample)
         torch.testing.assert_close(stream.padded_samples, reference.padded_samples)
+        # Batched cuBLAS mel products differed by up to 8.01e-5 on A100.
         torch.testing.assert_close(
-            stream.pending_mel_frames, reference.pending_mel_frames
+            stream.pending_mel_frames,
+            reference.pending_mel_frames,
+            rtol=1e-4,
+            atol=1e-4,
         )
-    # The 1,600-sample prefix fills the first encoder chunk exactly, leaving no pending frames.
-    for tensor in (batched[2].padded_samples, batched[2].pending_mel_frames):
-        assert tensor.untyped_storage().nbytes() == tensor.nbytes
+    # The two rows share compact sample tails but have different pending frame counts.
+    tail = batched[2].padded_samples
+    assert tail.untyped_storage().nbytes() == 2 * tail.nbytes
+    pending = batched[2].pending_mel_frames
+    assert pending.untyped_storage().nbytes() == pending.nbytes
     torch.testing.assert_close(frontend.encode(batched), frontend.encode(individual))
     for stream in batched + individual:
         frontend.finish(stream)
     torch.testing.assert_close(frontend.encode(batched), frontend.encode(individual))
+
+
+@pytest.mark.parametrize("device", AUDIO_DEVICES)
+def test_first_and_steady_push_share_one_stft(bundle_dir: Path, device: str) -> None:
+    frontend = NexTickAudioFrontend(
+        NexTickAudioEncoder(bundle_dir / "audio").to(device), capacity_sessions=4
+    )
+    batched = [frontend.open(), frontend.open()]
+    individual = [frontend.open(), frontend.open()]
+    generator = torch.Generator().manual_seed(5)
+    for _ in range(2):
+        chunks = [0.1 * torch.randn(2_560, generator=generator) for _ in batched]
+        with patch.object(torch, "stft", wraps=torch.stft) as stft:
+            frontend.push_batch(batched, chunks)
+        stft.assert_called_once()
+        assert stft.call_args.args[0].shape[0] == len(batched)
+        for stream, reference, chunk in zip(batched, individual, chunks, strict=True):
+            frontend.push(reference, chunk)
+            torch.testing.assert_close(
+                stream.pending_mel_frames,
+                reference.pending_mel_frames,
+                rtol=1e-4,
+                atol=1e-4,
+            )
+            torch.testing.assert_close(stream.padded_samples, reference.padded_samples)
+            torch.testing.assert_close(
+                stream.previous_sample, reference.previous_sample
+            )
+            assert stream.previous_sample is not None
+            for tensor in (
+                stream.previous_sample,
+                stream.padded_samples,
+                stream.pending_mel_frames,
+            ):
+                assert tensor.untyped_storage().nbytes() == len(batched) * tensor.nbytes
+        torch.testing.assert_close(
+            frontend.encode(batched), frontend.encode(individual)
+        )
+
+
+@pytest.mark.accelerator
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA graphs")
+def test_first_chunk_graph_matches_eager(bundle_dir: Path) -> None:
+    encoder = NexTickAudioEncoder(bundle_dir / "audio").to("cuda")
+    backend = current_platform.get_device_graph_backend(encoder.mel_filterbank.device)
+    assert backend is not None
+    graphed = NexTickAudioFrontend(encoder, 2, backend, (2,))
+    eager = NexTickAudioFrontend(encoder, 2)
+    streams = [graphed.open(), graphed.open()]
+    references = [eager.open(), eager.open()]
+    generator = torch.Generator().manual_seed(6)
+    for captures in (graphed.captured_first_batches, graphed.captured_batches):
+        chunks = [torch.randn(2_560, generator=generator) for _ in streams]
+        graphed.push_batch(streams, chunks)
+        eager.push_batch(references, chunks)
+        with patch.object(captures[2], "graph", wraps=captures[2].graph) as graph:
+            actual = graphed.encode(streams)
+        graph.replay.assert_called_once()
+        torch.testing.assert_close(actual, eager.encode(references))
+        for stream, reference in zip(streams, references, strict=True):
+            torch.testing.assert_close(stream.encoder_frames, reference.encoder_frames)
+            assert stream.slot.seen_frames == reference.slot.seen_frames
 
 
 def test_push_batch_rejects_invalid_input_before_advancing_streams(
@@ -373,22 +452,28 @@ def audio_append(
     )
 
 
+def perception_scheduler(
+    bundle_dir: Path, device: str, gather_window_ms: float
+) -> NexTickPerceptionScheduler:
+    with patch.object(NexTickBundle, "load") as load_bundle:
+        load_bundle.return_value.speech_onsets = SpeechOnsetRule(
+            frame_seconds=0.08, speech_dbfs=-40.0, speech_frames=2
+        )
+        return create_perception(
+            str(bundle_dir),
+            max_open_sessions=2,
+            graph_batch_sizes=[1, 2] if device == "cuda" else [],
+            gather_window_ms=gather_window_ms,
+            device=device,
+        )
+
+
 @pytest.mark.parametrize("device", AUDIO_DEVICES)
 def test_perception_warmup_and_local_frame_delivery(
     bundle_dir: Path, device: str
 ) -> None:
     """Warmup must leave all session slots reusable and appends must keep frames on device."""
-    with patch.object(NexTickBundle, "load") as load_bundle:
-        load_bundle.return_value.speech_onsets = SpeechOnsetRule(
-            frame_seconds=0.08, speech_dbfs=-40.0, speech_frames=2
-        )
-        scheduler = create_perception(
-            str(bundle_dir),
-            max_open_sessions=2,
-            graph_batch_sizes=[1, 2] if device == "cuda" else [],
-            gather_window_ms=0.0,
-            device=device,
-        )
+    scheduler = perception_scheduler(bundle_dir, device, gather_window_ms=0.0)
     hooks = scheduler.session_hooks
     assert isinstance(hooks, NexTickPerceptionHooks)
     frontend = hooks.frontend
@@ -445,6 +530,54 @@ def test_perception_warmup_and_local_frame_delivery(
         assert hooks.streams[identity].encoder_frames == []
         hooks.close(identity)
     assert len(frontend.pool.active_slots) == 1
+
+
+def test_queued_arrival_still_gathers_next_peer(bundle_dir: Path) -> None:
+    """One arrival during encoding used to suppress the next gather window."""
+    scheduler = perception_scheduler(bundle_dir, "cpu", gather_window_ms=25.0)
+    first, second = SessionIdentity("first"), SessionIdentity("second")
+
+    def message(request_id: str, operation: SessionOperation) -> IncomingMessage:
+        request = OmniRequest(
+            None, metadata={SESSION_METADATA_KEY: operation.to_dict()}
+        )
+        return IncomingMessage(
+            request_id, "new_request", StagePayload(request_id, request, {})
+        )
+
+    stages = ("perception", "thinker")
+    for identity in (first, second):
+        scheduler.inbox.put(
+            message(f"open-{identity.id}", SessionOperation("open", identity, stages))
+        )
+        scheduler.compute(scheduler.inbox.get_nowait().data)
+    pcm = bytes(2_560 * 2)
+    chunk = audio_append(first, 0, pcm).chunk
+    scheduler.inbox.put(
+        message("first-0", SessionOperation("append", first, stages, chunk))
+    )
+    batch = [scheduler.inbox.get_nowait()]
+    scheduler.inbox.put(
+        message("second-0", SessionOperation("append", second, stages, chunk))
+    )
+    with closing(asyncio.new_event_loop()) as loop:
+        scheduler.run_batch(batch, loop)
+    assert scheduler.outbox.get_nowait().type == "result"
+    assert not scheduler.is_backlogged
+    queued = scheduler.inbox.get_nowait()
+    peer = message(
+        "first-1",
+        SessionOperation("append", first, stages, audio_append(first, 1, pcm).chunk),
+    )
+    scheduler.register_operation(peer)
+    with (
+        patch.object(time, "monotonic", return_value=1.0),
+        patch.object(scheduler.inbox, "get_nowait", side_effect=queue.Empty),
+        patch.object(scheduler.inbox, "get", return_value=peer) as wait,
+    ):
+        assert scheduler.collect_batch(queued) == [queued, peer]
+    wait.assert_called_once_with(timeout=pytest.approx(0.025))
+    scheduler.release_sessions_on_scheduler_stop()
 
 
 def test_pipeline_load_order_and_audio_route() -> None:

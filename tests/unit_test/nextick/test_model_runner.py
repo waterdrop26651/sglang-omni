@@ -2,18 +2,44 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
+from queue import Queue
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import pytest
 import torch
+from sglang.srt.managers.schedule_batch import FINISH_LENGTH, ReqKvInfo, ScheduleBatch
+from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
+from sglang.srt.mem_cache.unified_cache.components import ComponentType
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.runtime_context import get_context
+from sglang.srt.session.session_controller import SessionController
+from sglang.srt.session.streaming_session import SessionSlot
+from sglang.test.tree_slots import tree_slots_of
 
 from sglang_omni.models.nextick.bundle import NexTickBundle, NexTickTokenIds
-from sglang_omni.models.nextick.decision import DecodingRule, SpeechOnsetRule, WindowRule
+from sglang_omni.models.nextick.decision import (
+    DecodingRule,
+    SpeechOnsetRule,
+    WindowRule,
+)
 from sglang_omni.models.nextick.model_runner import NexTickThinkerModelRunner
 from sglang_omni.models.nextick.session_adapter import (
     NexTickDecisionRequestData,
     NexTickSessionState,
+    NexTickThinkerAdapter,
 )
+from sglang_omni.models.nextick.thinker_stage import NexTickThinkerScheduler
+from sglang_omni.proto.request import StagePayload
+from sglang_omni.proto.session import SessionIdentity
+from sglang_omni.scheduling.message import OutgoingMessage
+from sglang_omni.scheduling.sglang_backend.ar_session import ARSessionBridge
+from tests.unit_test.fixtures.pipeline_fakes import DenseModelConfig
 
 CHUNK_EOS, TOOL_START, TOOL_END = 100, 101, 102
 WINDOW_LOGITS = [0.0] * 6
@@ -93,6 +119,129 @@ def test_teacher_forcing_records_the_rule_pick() -> None:
     assert runner.choose_token(data, 0.9, EOS_LOGIT, 7, WINDOW_LOGITS) == 5
     assert runner.choose_token(data, 0.1, EOS_LOGIT, 8, WINDOW_LOGITS) == CHUNK_EOS
     assert [step.model_token_id for step in data.steps] == [CHUNK_EOS, 8]
+
+
+@pytest.mark.parametrize("fail_decision", [False, True])
+def test_thinker_warmup_releases_session_and_retained_tokens(
+    fail_decision: bool,
+) -> None:
+    """A failed or completed warmup must leave the full KV pool and outbox available to the first session."""
+    runner = make_runner()
+    runner.embed_tokens = torch.nn.Embedding(120, 8, dtype=torch.bfloat16)
+    adapter = NexTickThinkerAdapter(runner.bundle, vocab_size=120, prompt_ids=[1, 2])
+    scheduler = NexTickThinkerScheduler.__new__(NexTickThinkerScheduler)
+    scheduler.model_runner = runner
+    scheduler.model_config = DenseModelConfig(vocab_size=120, context_len=64)
+    scheduler.max_running_requests = 2
+    scheduler.max_req_len = 63
+    scheduler.outbox = Queue()
+    scheduler.enable_overlap = False
+    scheduler.async_pending = None
+    scheduler.previous_pending_decode = None
+    scheduler.running_batch = ScheduleBatch(reqs=[], batch_is_full=False)
+    scheduler.session_bridge = bridge = ARSessionBridge(scheduler, adapter)
+    identity = SessionIdentity("warmup")
+    prefill = ScheduleBatch(reqs=[], batch_is_full=False)
+    decode = ScheduleBatch(reqs=[], batch_is_full=False)
+    batch_result = GenerationBatchResult()
+
+    def admit(payloads: list[StagePayload]) -> None:
+        (payload,) = payloads
+        assert scheduler.route_session_input(payload)
+        assert identity in adapter.states
+        assert payload.data["unit_end_seconds"] == 0.16
+        assert payload.data["speech_flags"] == [False, False]
+        assert payload.data["is_last"]
+        decision = scheduler.run_request_builder(payload, "thinker")
+        assert isinstance(decision, NexTickDecisionRequestData)
+        (span,) = decision.unit_embedding_spans
+        torch.testing.assert_close(
+            span.input_embeds, torch.zeros(2, 8, dtype=torch.bfloat16)
+        )
+        bridge.create_session_request(payload, decision)
+        prefill.reqs.append(decision.req)
+        decode.reqs.append(decision.req)
+
+    def finish(batch: ScheduleBatch, result: GenerationBatchResult) -> None:
+        assert batch is scheduler.cur_batch
+        assert result is batch_result
+        if batch is prefill:
+            return
+        else:
+            assert batch is decode and scheduler.last_batch is prefill
+        (request,) = batch.reqs
+        request.finished_reason = FINISH_LENGTH(length=1)
+        scheduler.session_controller.get(identity.id).finish_req(request)
+        bridge.complete(request.rid)
+        # The finished decision retains its prompt until the native streaming session closes.
+        (row,) = scheduler.req_to_token_pool.alloc_rows(1)
+        scheduler.req_to_token_pool.write(
+            (row, slice(0, 4)), scheduler.token_to_kv_pool_allocator.alloc(4)
+        )
+        scheduler.tree_cache.session.slots[identity.id] = SessionSlot(
+            kv=ReqKvInfo(req_pool_idx=row, kv_committed_len=4, kv_allocated_len=4)
+        )
+        if fail_decision:
+            scheduler.outbox.put(
+                OutgoingMessage(request.rid, "error", RuntimeError("decision failed"))
+            )
+        else:
+            scheduler.outbox.put(OutgoingMessage(request.rid, "result"))
+        scheduler.outbox.put(OutgoingMessage(request.rid, "wakeup"))
+
+    with get_context().override_server_args(page_size=1):
+        pool = MHATokenToKVPool(
+            size=64,
+            page_size=1,
+            dtype=torch.float32,
+            head_num=1,
+            head_dim=8,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        scheduler.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
+            size=64, dtype=torch.float32, device="cpu", kvcache=pool, need_sort=False
+        )
+        scheduler.req_to_token_pool = ReqToTokenPool(
+            size=2, max_context_len=64, device="cpu", enable_memory_saver=False
+        )
+        scheduler.tree_cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=True,
+                req_to_token_pool=scheduler.req_to_token_pool,
+                token_to_kv_pool_allocator=scheduler.token_to_kv_pool_allocator,
+                page_size=1,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+            )
+        )
+        scheduler.session_controller = SessionController(scheduler.tree_cache)
+        with (
+            patch.object(scheduler, "process_input_requests", side_effect=admit),
+            patch.object(
+                scheduler, "get_next_batch_to_run", side_effect=[prefill, decode]
+            ),
+            patch.object(scheduler, "run_batch", return_value=batch_result) as forward,
+            patch.object(scheduler, "process_batch_result", side_effect=finish),
+            (
+                pytest.raises(RuntimeError, match="decision failed")
+                if fail_decision
+                else nullcontext()
+            ),
+        ):
+            scheduler.warm_up_serving_thread()
+        assert forward.call_count == 2
+        assert (
+            not bridge.sessions
+            and not bridge.units_by_request_id
+            and not adapter.states
+        )
+        assert scheduler.session_controller.get(identity.id) is None
+        assert not scheduler.tree_cache.session_records()
+        assert scheduler.token_to_kv_pool_allocator.available_size() == 64
+        assert scheduler.req_to_token_pool.available_size() == 2
+        assert scheduler.cur_batch is scheduler.last_batch is None
+        assert scheduler.outbox.empty()
 
 
 def test_a_chunked_prompt_records_no_step() -> None:

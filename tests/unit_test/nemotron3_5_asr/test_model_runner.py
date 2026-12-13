@@ -14,19 +14,20 @@ from numpy.typing import NDArray
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.generation.utils import GenerateDecoderOnlyOutput
 
-from sglang_omni.models.nemotron3_5_asr import encoder, encoder_state_pool, model_runner
+from sglang_omni.models.nemotron3_5_asr import encoder, model_runner
 from sglang_omni.models.nemotron3_5_asr.encoder import (
     CapturedEncoderBatch,
     NemotronStreamingEncoderGraphRunner,
     encode_pooled_streaming_batch,
 )
-from sglang_omni.models.nemotron3_5_asr.encoder_state_pool import (
-    EncoderPoolLayout,
-    NemotronEncoderStatePool,
-)
 from sglang_omni.models.nemotron3_5_asr.model_runner import Nemotron3_5ASRModelRunner
 from sglang_omni.models.nemotron3_5_asr.request_builders import Nemotron3_5ASRRequest
 from sglang_omni.proto.request import OmniRequest, StagePayload
+from sglang_omni.scheduling import encoder_state_pool
+from sglang_omni.scheduling.encoder_state_pool import (
+    EncoderPoolLayout,
+    NemotronEncoderStatePool,
+)
 
 ENCODER_POOL_LAYOUT = EncoderPoolLayout(
     attention_shape=(1, 1, 4, 2),

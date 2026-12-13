@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from pathlib import Path
@@ -20,6 +21,7 @@ from sglang_omni.models.nextick.decision import speech_frame_flags
 from sglang_omni.platforms import current_platform
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import ResourceUsage, SessionIdentity
+from sglang_omni.scheduling.message import IncomingMessage
 from sglang_omni.scheduling.session import (
     BatchedSessionHooks,
     SessionAppend,
@@ -141,6 +143,17 @@ class NexTickPerceptionHooks(BatchedSessionHooks):
         return payloads
 
 
+class NexTickPerceptionScheduler(SessionScheduler):
+    def run_batch(
+        self, batch: list[IncomingMessage], loop: asyncio.AbstractEventLoop
+    ) -> None:
+        try:
+            super().run_batch(batch, loop)
+        finally:
+            # One out-of-phase arrival during each encode can otherwise keep every batch at size one.
+            self.is_backlogged = False
+
+
 def create_perception(
     model_path: str,
     *,
@@ -149,7 +162,7 @@ def create_perception(
     gather_window_ms: float,
     device: str | None = None,
     gpu_id: int | None = None,
-) -> SessionScheduler:
+) -> NexTickPerceptionScheduler:
     bundle_dir = Path(model_path)
     concrete_device = resolve_concrete_device(device, gpu_id)
     started = time.perf_counter()
@@ -169,11 +182,11 @@ def create_perception(
         record_encoder_frames=False,
     )
     logger.info(
-        f"NexTick audio encoder loaded in {loaded - started:.1f} s, graphs for {sorted(frontend.captured_batches)} sessions captured in {time.perf_counter() - loaded:.1f} s"
+        f"NexTick encoder loaded in {loaded - started:.1f} s, first and steady graphs for {sorted(frontend.captured_batches)} sessions captured in {time.perf_counter() - loaded:.1f} s"
     )
     hooks = NexTickPerceptionHooks(
         NexTickBundle.load(bundle_dir), frontend, gather_window_ms
     )
-    return SessionScheduler(
+    return NexTickPerceptionScheduler(
         hooks, max_open_sessions=max_open_sessions, max_concurrency=1
     )

@@ -21,10 +21,6 @@ from sglang_omni.models.nemotron3_5_asr.encoder import (
     NemotronStreamingEncoderGraphRunner,
     encode_pooled_streaming_batch,
 )
-from sglang_omni.models.nemotron3_5_asr.encoder_state_pool import (
-    EncoderPoolLayout,
-    NemotronEncoderStatePool,
-)
 from sglang_omni.models.nemotron3_5_asr.model_runner import (
     Nemotron3_5ASRModelRunner,
     Nemotron3_5ASRPreparedChunk,
@@ -33,6 +29,10 @@ from sglang_omni.platforms.device_graph import (
     CudaDeviceGraphBackend,
     DeviceGraphBackend,
     XpuDeviceGraphBackend,
+)
+from sglang_omni.scheduling.encoder_state_pool import (
+    EncoderPoolLayout,
+    NemotronEncoderStatePool,
 )
 from sglang_omni.vendor.nemotron3_5_asr import processing_nemotron3_5_asr as processing
 from sglang_omni.vendor.nemotron3_5_asr.configuration_nemotron3_5_asr import (
