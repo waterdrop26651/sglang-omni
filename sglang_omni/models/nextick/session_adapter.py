@@ -38,6 +38,7 @@ class NexTickSessionState:
     # None until the first decision chooses one; the first window is the floor.
     window_seconds: float | None = None
     queued_frames: list[torch.Tensor] = field(default_factory=list)
+    speech_frame_count: int = 0
     speech_run_frames: int = 0
     onset_seconds: list[float] = field(default_factory=list)
 
@@ -111,11 +112,12 @@ class NexTickThinkerAdapter(ARSessionAdapter):
         speech_flags: list[bool] = payload.data["speech_flags"]
         onset_rule = self.bundle.speech_onsets
         state.queued_frames.append(payload.data["frames"])
-        first_frame_end_seconds = unit_end_seconds - (len(speech_flags) - 1) * onset_rule.frame_seconds
-        for index, is_speech in enumerate(speech_flags):
+        for is_speech in speech_flags:
+            state.speech_frame_count += 1
             state.speech_run_frames = state.speech_run_frames + 1 if is_speech else 0
             if state.speech_run_frames == onset_rule.speech_frames:
-                state.onset_seconds.append(first_frame_end_seconds + index * onset_rule.frame_seconds)
+                # The replay's own arithmetic: an onset at a window's start can round just past it and cut that window.
+                state.onset_seconds.append(state.speech_frame_count * onset_rule.frame_seconds)
             else:
                 pass
         windows = self.bundle.windows
@@ -143,8 +145,9 @@ class NexTickThinkerAdapter(ARSessionAdapter):
             assert self.prompt_ids is not None, "streamed sessions need the adapter's system prompt"
             prompt_ids = list(self.prompt_ids) if state.is_prompt_pending else []
             state.queued_frames.clear()
-            state.onset_seconds.clear()
             state.window_start_seconds = payload.data["unit_end_seconds"]
+            # An onset counts for a window it falls strictly inside, so one at this boundary may still cut the next.
+            state.onset_seconds = [onset for onset in state.onset_seconds if onset > state.window_start_seconds]
         else:
             frames = payload.data["frames"]
             text_ids = payload.data["text_ids"]
