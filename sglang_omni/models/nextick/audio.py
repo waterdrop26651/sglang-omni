@@ -145,9 +145,13 @@ class NexTickAudioEncoder(nn.Module):
         encoder_config._attn_implementation = "sdpa"
         # The encoder state pool reads its layout from config.encoder_config, the shape a full ASR model has.
         self.config = NexTickAudioConfig(encoder_config=encoder_config)
-        self.encoder = NemotronAsrStreamingEncoder(encoder_config)
+        # Built on the meta device: initializing 600M parameters on the CPU only to overwrite them took most of the load.
+        with torch.device("meta"):
+            self.encoder = NemotronAsrStreamingEncoder(encoder_config)
         nemo_state = load_file(audio_dir / "nemo_encoder.safetensors")
-        self.encoder.load_state_dict({rename_nemo_parameter(name): tensor for name, tensor in nemo_state.items()}, strict=True)
+        self.encoder.load_state_dict({rename_nemo_parameter(name): tensor for name, tensor in nemo_state.items()}, strict=True, assign=True)
+        positions = self.encoder.encode_positions
+        positions.inv_freq = positions.compute_default_relative_positional_parameters(encoder_config)
         hidden_size = encoder_config.hidden_size
         projector_state = load_file(audio_dir / "projector.safetensors")
         output_size = projector_state["3.weight"].shape[0]
