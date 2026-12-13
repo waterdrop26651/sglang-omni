@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from array import array
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 
 import torch
@@ -15,6 +16,8 @@ from sglang_omni.models.nextick.bundle import NexTickBundle
 from sglang_omni.models.nextick.decision import choose_window_seconds, window_end_seconds
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, TimedChunk
+
+DECISION_FORMAT = "nextick.decision"
 from sglang_omni.scheduling.sglang_backend.ar_session import (
     ARSessionAdapter,
     ARSessionPreparation,
@@ -61,6 +64,7 @@ class NexTickDecisionRequestData(SGLangARRequestData):
     # Tokens of the open tool call, None outside one.
     tool_call_length: int | None = None
     is_cap_reached: bool = False
+    decision_record: dict[str, object] | None = None
 
 
 class NexTickThinkerAdapter(ARSessionAdapter):
@@ -193,11 +197,12 @@ class NexTickThinkerAdapter(ARSessionAdapter):
             forced_token_ids=payload.data.get("forced_token_ids"),
         )
 
-    def result(
-        self,
-        session_identity: SessionIdentity,
-        request_data: NexTickDecisionRequestData,
-    ) -> StagePayload:
+    def close_decision(self, request_data: NexTickDecisionRequestData) -> dict[str, object]:
+        """The decision's record; the first call also updates the session's silent run and next window."""
+        if request_data.decision_record is not None:
+            return request_data.decision_record
+        else:
+            pass
         chunk_eos = self.bundle.token_ids.chunk_eos
         token_ids = [
             token_id for token_id in request_data.output_ids if token_id != chunk_eos
@@ -212,17 +217,40 @@ class NexTickThinkerAdapter(ARSessionAdapter):
             torch.tensor(request_data.steps[-1].window_logits).softmax(-1).tolist()
         )
         state.window_seconds = choose_window_seconds(window_probabilities, self.bundle.windows)
+        request_data.decision_record = {
+            "token_ids": token_ids,
+            "is_capped": request_data.is_cap_reached,
+            "window_probabilities": window_probabilities,
+            "text": "" if self.tokenizer is None else self.tokenizer.decode(token_ids),
+            "window_seconds": state.window_seconds,
+            "decision_end_seconds": state.window_start_seconds,
+            "steps": [asdict(step) for step in request_data.steps],
+        }
+        return request_data.decision_record
+
+    def flush(
+        self,
+        session_identity: SessionIdentity,
+        request_data: NexTickDecisionRequestData,
+    ) -> Iterable[TimedChunk]:
+        """A streamed session's output: one record per decision, the last one ending the stream."""
+        record = self.close_decision(request_data)
+        return [
+            TimedChunk(
+                modality="text",
+                t_start_ms=1000 * record["decision_end_seconds"],
+                duration_ms=0,
+                seq=0,
+                payload=record,
+                format=DECISION_FORMAT,
+                eos=request_data.stage_payload.data["is_last"],
+            )
+        ]
+
+    def result(
+        self,
+        session_identity: SessionIdentity,
+        request_data: NexTickDecisionRequestData,
+    ) -> StagePayload:
         payload = request_data.stage_payload
-        return StagePayload(
-            payload.request_id,
-            payload.request,
-            {
-                "token_ids": token_ids,
-                "is_capped": request_data.is_cap_reached,
-                "window_probabilities": window_probabilities,
-                "text": "" if self.tokenizer is None else self.tokenizer.decode(token_ids),
-                "window_seconds": state.window_seconds,
-                "decision_end_seconds": state.window_start_seconds,
-                "steps": [asdict(step) for step in request_data.steps],
-            },
-        )
+        return StagePayload(payload.request_id, payload.request, self.close_decision(request_data))

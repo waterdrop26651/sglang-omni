@@ -7,6 +7,7 @@ from collections.abc import Iterable
 
 from sglang_omni.client.client import Client
 from sglang_omni.models.nextick.config import NexTickPipelineConfig
+from sglang_omni.models.nextick.session_adapter import DECISION_FORMAT
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import OutputChunk, SessionIdentity, SessionLimits
 from sglang_omni.serve.realtime.adapters import CoordinatorAdapter
@@ -25,7 +26,6 @@ from sglang_omni.serve.realtime.types import Capabilities, RuntimeLimits
 SAMPLE_RATE = 16_000
 # The encoder's chunk and NexTick's window grid.
 NATIVE_UNIT_MS = 160
-DECISION_FORMAT = "nextick.decision"
 
 
 class NexTickOutput:

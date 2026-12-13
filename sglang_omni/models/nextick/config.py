@@ -17,7 +17,7 @@ from sglang_omni.config.schema import (
     StageConfig,
 )
 
-PREFIX = "sglang_omni.models.nextick.stages"
+PREFIX = "sglang_omni.models.nextick"
 DEFAULT_MAX_SESSIONS = 16
 THINKER_MEMORY_FRACTION = 0.75
 ENCODER_GRAPH_BATCH_SIZES = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64]
@@ -29,14 +29,14 @@ def stages() -> list[StageConfig]:
             name="perception",
             process="perception",
             gpu=0,
-            factory_path=f"{PREFIX}.create_perception",
+            factory_path=f"{PREFIX}.perception_stage.create_perception",
             next="thinker",
         ),
         EngineStageConfig(
             name="thinker",
             process="thinker",
             gpu=0,
-            factory_path=f"{PREFIX}.create_thinker",
+            factory_path=f"{PREFIX}.thinker_stage.create_thinker",
             factory=FactoryArgs(dtype="bfloat16"),
             engine=EngineArgs(mem_fraction_static=THINKER_MEMORY_FRACTION),
             terminal=True,
