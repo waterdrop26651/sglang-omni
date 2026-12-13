@@ -5159,7 +5159,7 @@ class OmniScheduler(Generic[RequestDataT]):
             self.process_admin_requests()
             recv_reqs = self.recv_requests()
             recv_reqs.extend(self.take_deferred_request_payloads())
-            self.process_input_requests(recv_reqs)
+            self.process_input_and_cut_wave_requests(recv_reqs)
             if self.pause_state.paused:
                 self.process_admin_requests()
                 time.sleep(0.001)
@@ -5193,6 +5193,30 @@ class OmniScheduler(Generic[RequestDataT]):
             pass
         self.last_batch = batch
         return bool(batch)
+
+    def process_input_and_cut_wave_requests(
+        self, recv_reqs: list[StagePayload]
+    ) -> None:
+        """Admit received requests; after a history cut, admit the units that arrived while it ran too."""
+        history_cuts_before = (
+            0 if self.session_bridge is None else self.session_bridge.history_cut_count
+        )
+        self.process_input_requests(recv_reqs)
+        # note (wangzihao): A cut moves KV on this thread for milliseconds, past the coalesce wait, so the wave's later units would land in a second prefill; the re-drain stays on one TP rank and off while paused until every rank is shown to drain the same follow-up.
+        if (
+            self.session_bridge is not None
+            and self.session_bridge.history_cut_count > history_cuts_before
+            and self.tp_size == 1
+            and not self.pause_state.paused
+        ):
+            follow_up_reqs = self.recv_requests()
+            follow_up_reqs.extend(self.take_deferred_request_payloads())
+            if follow_up_reqs:
+                self.process_input_requests(follow_up_reqs)
+            else:
+                pass
+        else:
+            pass
 
     def event_loop_overlap(self) -> None:
         # note (YzXiao): deleting this guard would let __getattr__ expose a loop without Omni's chunk boundary handling.

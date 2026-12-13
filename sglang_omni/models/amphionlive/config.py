@@ -3,9 +3,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    field_validator,
+    model_validator,
+)
 
 from sglang_omni.admission import REQUEST_TO_TOKEN_SLOTS_RESERVED_FOR_RETAINED_KV
 from sglang_omni.config.schema import (
@@ -50,6 +58,13 @@ TALKER_GPU_MEMORY_FRACTION_4B = 0.38
 TALKER_GPU_MEMORY_FRACTION_1_7B = 0.50
 FLASH_TTS_OUTPUT_SAMPLE_RATE_HZ = 24000
 
+# note (wangzihao): Windows sized on A100-80GB so max_sessions sessions at their hard ceiling fit each variant's thinker memory fraction.
+WINDOW_HIGH_TOKENS_9B = 12288
+WINDOW_LOW_TOKENS_9B = 8192
+WINDOW_HIGH_TOKENS_DENSE = 4096
+WINDOW_LOW_TOKENS_DENSE = 2560
+MIN_WINDOW_WATERMARK_GAP_TOKENS = 128
+
 TalkerBackendKind = Literal["native_dots", "flash_tts"]
 QuantizationKind = Literal["awq", "gptq", "fp8", "w4a16"]
 OutputSampleRateHz = Literal[24000, 48000]
@@ -87,6 +102,52 @@ class AmphionLiveDecodeConfig(BaseModel):
     def to_override_dict(self) -> dict[str, JsonValue]:
         """Return non-None decode fields formatted for session request params."""
         return self.model_dump(mode="json", exclude_none=True)
+
+
+class AmphionLiveContextWindowConfig(BaseModel):
+    """Thinker history window: past the high watermark the oldest frame units go until the low one."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    sliding_window_mode: Literal["off", "basic"] = "basic"
+    window_high_tokens: int = Field(default=WINDOW_HIGH_TOKENS_9B, ge=256)
+    window_low_tokens: int = Field(default=WINDOW_LOW_TOKENS_9B, ge=128)
+
+    @model_validator(mode="after")
+    def check_watermarks(self) -> "AmphionLiveContextWindowConfig":
+        if self.sliding_window_mode == "basic" and (
+            self.window_high_tokens - self.window_low_tokens
+            < MIN_WINDOW_WATERMARK_GAP_TOKENS
+        ):
+            raise ValueError(
+                "window.window_low_tokens must sit at least "
+                f"{MIN_WINDOW_WATERMARK_GAP_TOKENS} tokens below window.window_high_tokens"
+            )
+        else:
+            return self
+
+
+def default_context_window(is_hybrid_backbone: bool) -> AmphionLiveContextWindowConfig:
+    """The window each backbone is sized for: the 9B hybrid one, or the narrower dense one."""
+    if is_hybrid_backbone:
+        return AmphionLiveContextWindowConfig()
+    else:
+        return AmphionLiveContextWindowConfig(
+            window_high_tokens=WINDOW_HIGH_TOKENS_DENSE,
+            window_low_tokens=WINDOW_LOW_TOKENS_DENSE,
+        )
+
+
+def fill_dense_window_watermarks(raw_window: object) -> object:
+    """Fill the watermarks a partial window mapping omits with the dense defaults, not the 9B ones."""
+    if isinstance(raw_window, Mapping):
+        return {
+            "window_high_tokens": WINDOW_HIGH_TOKENS_DENSE,
+            "window_low_tokens": WINDOW_LOW_TOKENS_DENSE,
+            **raw_window,
+        }
+    else:
+        return raw_window
 
 
 def build_amphionlive_stages(
@@ -176,6 +237,9 @@ class AmphionLivePipelineConfig(PipelineConfig):
     coalesce_ms: float = Field(default=DEFAULT_COALESCE_MS, ge=0.0, le=80.0)
     enable_cuda_graph: bool = True
     decode: AmphionLiveDecodeConfig = Field(default_factory=AmphionLiveDecodeConfig)
+    window: AmphionLiveContextWindowConfig = Field(
+        default_factory=AmphionLiveContextWindowConfig
+    )
     entry_stage: str = PERCEPTION_STAGE
     placement: PlacementConfig = Field(
         default_factory=lambda: PlacementConfig(
@@ -221,6 +285,7 @@ class AmphionLivePipelineConfig(PipelineConfig):
                 "enable_prefill_cuda_graph": self.enable_cuda_graph,
                 "prefill_coalesce_wait_ms": self.coalesce_ms,
                 "server_args_overrides": server_args_overrides,
+                **self.window.model_dump(),
             }
         elif stage_name == TALKER_STAGE:
             talker_kwargs: dict[str, JsonValue] = {
@@ -253,14 +318,30 @@ class AmphionLive4BPipelineConfig(AmphionLivePipelineConfig):
     """Edge-tier AmphionLive-1.0 4B Qwen3 full-duplex configuration."""
 
     max_sessions: int = Field(default=DEFAULT_MAX_SESSIONS_4B, ge=1)
+    window: AmphionLiveContextWindowConfig = Field(
+        default_factory=lambda: default_context_window(is_hybrid_backbone=False)
+    )
     stages: list[StageConfig] = Field(default_factory=amphionlive_4b_stages_factory)
+
+    @field_validator("window", mode="before")
+    @classmethod
+    def fill_window_watermarks(cls, raw_window: object) -> object:
+        return fill_dense_window_watermarks(raw_window)
 
 
 class AmphionLive17BPipelineConfig(AmphionLivePipelineConfig):
     """Lightweight AmphionLive-1.0 1.7B Qwen3 full-duplex configuration."""
 
     max_sessions: int = Field(default=DEFAULT_MAX_SESSIONS_1_7B, ge=1)
+    window: AmphionLiveContextWindowConfig = Field(
+        default_factory=lambda: default_context_window(is_hybrid_backbone=False)
+    )
     stages: list[StageConfig] = Field(default_factory=amphionlive_1_7b_stages_factory)
+
+    @field_validator("window", mode="before")
+    @classmethod
+    def fill_window_watermarks(cls, raw_window: object) -> object:
+        return fill_dense_window_watermarks(raw_window)
 
 
 class AmphionLiveFlashTTSPipelineConfig(AmphionLivePipelineConfig):
@@ -283,6 +364,7 @@ __all__ = [
     "AmphionLive17BPipelineConfig",
     "AmphionLive4BPipelineConfig",
     "AmphionLive9BPipelineConfig",
+    "AmphionLiveContextWindowConfig",
     "AmphionLiveDecodeConfig",
     "AmphionLiveFlashTTSPipelineConfig",
     "AmphionLivePipelineConfig",
@@ -291,4 +373,5 @@ __all__ = [
     "TALKER_STAGE",
     "THINKER_STAGE",
     "Variants",
+    "default_context_window",
 ]

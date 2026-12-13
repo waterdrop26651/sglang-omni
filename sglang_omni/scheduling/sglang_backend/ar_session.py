@@ -43,6 +43,7 @@ from sglang_omni.scheduling.sglang_backend.history_cut import (
     NeoxKeyPositionShifter,
     RetainedKV,
     SessionRows,
+    attention_kv_cache,
     check_retained_kv_cut,
     cut_retained_kv,
     cut_token_ids,
@@ -248,6 +249,20 @@ class ARSessionAdapter:
         """
         return None
 
+    def on_history_cut(
+        self, session_identity: SessionIdentity, cut: HistoryCut
+    ) -> None:
+        """Drop the cut from auxiliary history once the session's ids, KV and spans have dropped it."""
+
+    def check_retained_kv_state(
+        self,
+        session_identity: SessionIdentity,
+        *,
+        history_length: int,
+        has_retained_kv: bool,
+    ) -> None:
+        """Refuse a unit before any session edit when its retained history cannot be rebuilt without the KV it lost."""
+
     def shift_key_positions(
         self, keys: torch.Tensor, distances: torch.Tensor
     ) -> torch.Tensor:
@@ -340,6 +355,7 @@ class ARSessionBridge:
         self.sessions: dict[str, BridgeSession] = {}
         self.units_by_request_id: dict[str, SessionUnit] = {}
         self.cancelling_request_id: str | None = None
+        self.history_cut_count: int = 0
 
     def drain(self) -> None:
         self.bridge_scheduler.synchronize_launched_decode()
@@ -551,6 +567,14 @@ class ARSessionBridge:
         )
         session = self.sessions[unit.session_identity.id]
         history_length = retained_history_length(native_session)
+        record = self.bridge_scheduler.tree_cache.session_records().get(
+            native_session.session_id
+        )
+        self.adapter.check_retained_kv_state(
+            unit.session_identity,
+            history_length=history_length,
+            has_retained_kv=record is not None and record.holds_kv,
+        )
         # note (ratish): the whole max_new_tokens is granted only while the forwarded tokens fit max_req_len; the last sampled token is never forwarded.
         history_capacity = (
             self.bridge_scheduler.max_req_len
@@ -651,7 +675,9 @@ class ARSessionBridge:
         shifter = self.adapter.key_position_shifter()
         if isinstance(shifter, NeoxKeyPositionShifter):
             is_warmed = warmup_neox_kv_cut_kernel(
-                self.bridge_scheduler.token_to_kv_pool_allocator.get_kvcache(),
+                attention_kv_cache(
+                    self.bridge_scheduler.token_to_kv_pool_allocator.get_kvcache()
+                ),
                 shifter.cos_sin_cache,
                 rotary_dim=shifter.rotary_dim,
             )
@@ -677,7 +703,9 @@ class ARSessionBridge:
         )
         # note (0xtoward): After an abort the session holds no KV, and the next unit re-prefills the shortened ids.
         retained_record = record if record is not None and record.holds_kv else None
-        kv_cache = self.bridge_scheduler.token_to_kv_pool_allocator.get_kvcache()
+        kv_cache = attention_kv_cache(
+            self.bridge_scheduler.token_to_kv_pool_allocator.get_kvcache()
+        )
         shift_key_positions = self.adapter.key_position_shifter()
         # note (wangzihao): Every bound is checked on the host before the first edit, so a refused cut leaves the ids, KV and spans as they were.
         kept_spans = [
@@ -712,6 +740,8 @@ class ARSessionBridge:
         else:
             pass
         session.embedding_spans = kept_spans
+        self.adapter.on_history_cut(session.session_identity, cut)
+        self.history_cut_count += 1
         logger.info(
             "Session %s: dropped %d history tokens in %d ranges, %d kept",
             native_session.session_id,

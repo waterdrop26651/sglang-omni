@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 import torch
+from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.srt.session.session_controller import Session
 from sglang.srt.utils.common import ceil_align
 
@@ -249,6 +250,14 @@ def check_retained_kv_cut(
             )
         else:
             pass
+
+
+def attention_kv_cache(kv_cache: LayerKVCache) -> LayerKVCache:
+    """The pool holding a session's attention KV rows; a hybrid model keeps them apart from its recurrent state."""
+    if isinstance(kv_cache, HybridLinearKVPool):
+        return kv_cache.full_kv_pool
+    else:
+        return kv_cache
 
 
 def cut_retained_kv(

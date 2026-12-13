@@ -7,16 +7,22 @@ import os
 import queue
 import statistics
 import threading
+from array import array
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from unittest.mock import Mock
+from types import MethodType, SimpleNamespace
+from unittest.mock import Mock, create_autospec
 
 import pytest
 import torch
+from pydantic import ValidationError
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
+from sglang.srt.managers.io_struct import SessionParams, TokenizedGenerateReqInput
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
+from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     ForwardMode,
@@ -27,10 +33,18 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
 )
 from sglang.srt.models.qwen3 import Qwen3ForCausalLM as SGLangQwen3ForCausalLM
 from sglang.srt.models.qwen3_5_text import Qwen3_5ForCausalLM as SGLangQwen35ForCausalLM
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.server_args import ServerArgs
+from sglang.srt.session.session_controller import Session
 from transformers import AutoTokenizer, Qwen3ForCausalLM
 from transformers.cache_utils import Cache
 from transformers.models.qwen3_5 import Qwen3_5ForCausalLM
 
+from sglang_omni.admission import ContextExhaustedError
+from sglang_omni.models.amphionlive.config import (
+    AmphionLiveContextWindowConfig,
+    Variants,
+)
 from sglang_omni.models.amphionlive.fusion import (
     CONTROL_SLOTS,
     YIELD_CONTROL_SLOT,
@@ -51,8 +65,11 @@ from sglang_omni.models.amphionlive.spec import (
     YieldReadoutMode,
 )
 from sglang_omni.models.amphionlive.thinker import (
+    DEFAULT_CONTEXT_LENGTH,
     DUPLEX_HEAD_WEIGHT_PREFIXES,
     IDLE_PAUSE_QUIET_FRAMES,
+    MAX_TOOL_TOKENS,
+    MAX_VAD_HISTORY_BLOCKS,
     TALKER_SPEAKING_CONTROL_FORMAT,
     TALKER_SPEAKING_CONTROL_TYPE,
     ActiveReplyState,
@@ -65,10 +82,12 @@ from sglang_omni.models.amphionlive.thinker import (
     AmphionLiveUnitRequestData,
     build_hybrid_decode_cuda_graph_bs,
     build_prefill_token_buckets,
+    check_context_window_kv_cache,
     checked_tool_call,
     create_thinker_scheduler,
     is_duplex_head_weight_name,
     materialize_prefill_fusion_batch,
+    max_burst_tokens,
     parse_tool_call,
     slice_fusion_suffix,
 )
@@ -87,7 +106,9 @@ from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.sglang_backend.ar_session import (
     ARSessionBridge,
     BridgeSession,
+    SessionUnit,
 )
+from sglang_omni.scheduling.sglang_backend.history_cut import attention_kv_cache
 from sglang_omni.scheduling.types import (
     ModelRunnerOutput,
     RequestOutput,
@@ -95,8 +116,31 @@ from sglang_omni.scheduling.types import (
     SchedulerRequest,
 )
 from tests.unit_test.fixtures.accelerator import require_cuda
-from tests.unit_test.fixtures.amphionlive_tokenizer import MinimalChatTokenizer
+from tests.unit_test.fixtures.amphionlive_tokenizer import (
+    FakeTokenEncoding,
+    MinimalChatTokenizer,
+)
 from tests.unit_test.fixtures.ar_session import ar_session_scheduler
+
+WINDOW_OFF = AmphionLiveContextWindowConfig(sliding_window_mode="off")
+ROPE_THETA = 1_000_000.0
+
+
+class WordChatTokenizer(MinimalChatTokenizer):
+    """One token per whitespace word, so window tests size prompts and inserts in words."""
+
+    def __call__(
+        self, text: str, *, add_special_tokens: bool = False
+    ) -> FakeTokenEncoding:
+        if add_special_tokens:
+            raise ValueError("WordChatTokenizer expects add_special_tokens=False")
+        else:
+            pass
+        token_ids = [
+            self.token_to_id.get(word, 20 + sum(ord(ch) for ch in word) % 50)
+            for word in text.split()
+        ]
+        return FakeTokenEncoding(input_ids=token_ids or [20])
 
 
 class MinimalBackboneDouble:
@@ -447,6 +491,8 @@ def make_session_adapter(
         tokenizer=tokenizer,
         context_length=1024,
         default_idle_pause=True,
+        context_window=WINDOW_OFF,
+        rotary_embedding=None,
     )
 
 
@@ -550,6 +596,8 @@ def test_adapter_placeholder_avoids_bos_and_slices_fusion_suffix() -> None:
         tokenizer=tokenizer,
         context_length=1024,
         default_idle_pause=False,
+        context_window=WINDOW_OFF,
+        rotary_embedding=None,
     )
     assert adapter.placeholder_token_id != tokenizer.bos_token_id
 
@@ -932,6 +980,8 @@ def test_materialize_prefill_fusion_batch_matches_single_session() -> None:
         tokenizer=tokenizer,
         context_length=1024,
         default_idle_pause=False,
+        context_window=WINDOW_OFF,
+        rotary_embedding=None,
     )
     adapter_solo = AmphionLiveThinkerAdapter(
         model,
@@ -941,6 +991,8 @@ def test_materialize_prefill_fusion_batch_matches_single_session() -> None:
         tokenizer=tokenizer,
         context_length=1024,
         default_idle_pause=False,
+        context_window=WINDOW_OFF,
+        rotary_embedding=None,
     )
     sids = [
         SessionIdentity("sess-0"),
@@ -1013,8 +1065,8 @@ def test_materialize_prefill_fusion_batch_matches_single_session() -> None:
             state_s = adapter_solo.states[sid]
             assert state_b.position_count == state_s.position_count
             assert torch.allclose(
-                torch.cat(state_b.fusion_rows, dim=0),
-                torch.cat(state_s.fusion_rows, dim=0),
+                torch.cat(slice_fusion_suffix(state_b, 0, state_b.position_count)),
+                torch.cat(slice_fusion_suffix(state_s, 0, state_s.position_count)),
                 atol=1e-5,
                 rtol=1e-5,
             )
@@ -1043,6 +1095,8 @@ def test_open_prefix_and_burst_rows_match_unsplit_session() -> None:
         tokenizer=tokenizer,
         context_length=1024,
         default_idle_pause=False,
+        context_window=WINDOW_OFF,
+        rotary_embedding=None,
     )
     reference, split = SessionIdentity("reference"), SessionIdentity("split")
     request = OmniRequest(None, params={"system_ids": [7, 4, 8]})
@@ -1072,7 +1126,10 @@ def test_open_prefix_and_burst_rows_match_unsplit_session() -> None:
         )
     baseline, state = adapter.states[reference], adapter.states[split]
     assert baseline.position_count == state.position_count == 4
-    assert torch.equal(torch.cat(state.fusion_rows), torch.cat(baseline.fusion_rows))
+    assert torch.equal(
+        torch.cat(slice_fusion_suffix(state, 0, state.position_count)),
+        torch.cat(slice_fusion_suffix(baseline, 0, baseline.position_count)),
+    )
     assert torch.equal(state.fusion_history, baseline.fusion_history)
     assert len(slice_fusion_suffix(state, 3, 1)[0]) == 1
     runner = AmphionLiveThinkerRunner.__new__(AmphionLiveThinkerRunner)
@@ -1096,7 +1153,7 @@ def test_open_prefix_and_burst_rows_match_unsplit_session() -> None:
             history = torch.cat([history, projected], dim=1)[
                 :, -adapter.fusion_history_len :
             ]
-            assert torch.equal(state.fusion_rows[-1], expected[0])
+            assert torch.equal(state.in_flight_fusion_rows[-1], expected[0])
             assert torch.equal(state.fusion_history, history)
     adapter.close(split)
     assert split not in adapter.states
@@ -1130,20 +1187,31 @@ def test_engine_builder_prefill_cuda_graph_policy() -> None:
     assert build_prefill_token_buckets(10) == [1, 2, 4, 8, 10, 25, 50]
 
     dense_on = AmphionLiveThinkerEngineBuilder(
-        dense_spec, max_open_sessions=16, enable_prefill_cuda_graph=True
+        dense_spec,
+        max_open_sessions=16,
+        enable_prefill_cuda_graph=True,
+        context_window=WINDOW_OFF,
     ).generation_defaults(dtype="bfloat16")
     assert dense_on["disable_cuda_graph"] is False
+    # An unwindowed pool must stay within the 4B memory fraction instead of reserving context_length per session.
+    assert dense_on["max_total_tokens"] == 16 * 4096
     assert dense_on["cuda_graph_backend_prefill"] == "breakable"
     assert dense_on["cuda_graph_bs_prefill"] == [1, 2, 4, 8, 12, 16, 25, 50]
 
     dense_off = AmphionLiveThinkerEngineBuilder(
-        dense_spec, max_open_sessions=16, enable_prefill_cuda_graph=False
+        dense_spec,
+        max_open_sessions=16,
+        enable_prefill_cuda_graph=False,
+        context_window=WINDOW_OFF,
     ).generation_defaults(dtype="bfloat16")
     assert dense_off["disable_cuda_graph"] is True
     assert dense_off["cuda_graph_backend_prefill"] == "disabled"
 
     hybrid_builder = AmphionLiveThinkerEngineBuilder(
-        hybrid_spec, max_open_sessions=8, enable_prefill_cuda_graph=True
+        hybrid_spec,
+        max_open_sessions=8,
+        enable_prefill_cuda_graph=True,
+        context_window=WINDOW_OFF,
     )
     hybrid_on = hybrid_builder.generation_defaults(dtype="bfloat16")
     assert hybrid_on["disable_cuda_graph"] is False
@@ -1171,7 +1239,10 @@ def test_engine_builder_prefill_cuda_graph_policy() -> None:
     assert 64 in large_buckets
 
     hybrid_off = AmphionLiveThinkerEngineBuilder(
-        hybrid_spec, max_open_sessions=8, enable_prefill_cuda_graph=False
+        hybrid_spec,
+        max_open_sessions=8,
+        enable_prefill_cuda_graph=False,
+        context_window=WINDOW_OFF,
     ).generation_defaults(dtype="bfloat16")
     assert hybrid_off["disable_cuda_graph"] is True
     assert hybrid_off["cuda_graph_backend_prefill"] == "disabled"
@@ -1200,6 +1271,8 @@ def test_adapter_dynamic_prefill_coalescing_tracks_active_sessions() -> None:
         tokenizer=tokenizer,
         context_length=1024,
         default_idle_pause=False,
+        context_window=WINDOW_OFF,
+        rotary_embedding=None,
         prefill_coalesce_wait_ms=10.0,
     )
 
@@ -1663,6 +1736,8 @@ def test_post_im_end_talker_speaking_keeps_yield_window_open() -> None:
         tokenizer=tokenizer,
         context_length=1024,
         default_idle_pause=False,
+        context_window=WINDOW_OFF,
+        rotary_embedding=None,
     )
     runner = AmphionLiveThinkerRunner.__new__(AmphionLiveThinkerRunner)
     runner.spec = spec
@@ -1764,6 +1839,8 @@ def test_talker_speaking_false_retires_finished_reply_and_preserves_newer_reply(
         tokenizer=tokenizer,
         context_length=1024,
         default_idle_pause=False,
+        context_window=WINDOW_OFF,
+        rotary_embedding=None,
     )
     runner = AmphionLiveThinkerRunner.__new__(AmphionLiveThinkerRunner)
     runner.spec = spec
@@ -2422,11 +2499,48 @@ def test_create_thinker_scheduler_forwards_device_to_builder(
     monkeypatch.setattr(AmphionLiveSpec, "from_model_dir", load_spec)
     monkeypatch.setattr(AmphionLiveThinkerEngineBuilder, "build", build_scheduler)
 
-    scheduler = create_thinker_scheduler("unused", device=device, gpu_id=gpu_id)
+    scheduler = create_thinker_scheduler(
+        "unused", device=device, gpu_id=gpu_id, sliding_window_mode="off"
+    )
     load_spec.assert_called_once_with("unused")
     assert scheduler is build_scheduler.return_value
     assert build_scheduler.call_args.kwargs["device"] == device
     assert build_scheduler.call_args.kwargs["gpu_id"] == gpu_id
+
+
+@pytest.mark.parametrize(
+    ("sliding_window_mode", "skip_server_warmup", "is_cut_warmed"),
+    [("basic", False, True), ("off", False, False), ("basic", True, False)],
+)
+def test_post_scheduler_setup_warms_the_history_cut_kernel_with_the_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+    sliding_window_mode: str,
+    skip_server_warmup: bool,
+    is_cut_warmed: bool,
+) -> None:
+    """A windowed thinker compiles its fused cut kernel during server warmup, once; an unwindowed thinker or a skipped warmup never does."""
+    builder = AmphionLiveThinkerEngineBuilder(
+        make_test_spec(),
+        context_window=AmphionLiveContextWindowConfig(
+            sliding_window_mode=sliding_window_mode
+        ),
+    )
+    builder.adapter = Mock()
+    builder.runner = Mock()
+    warm_up_sessions = Mock()
+    monkeypatch.setattr(builder, "warm_up_sessions", warm_up_sessions)
+    scheduler = Mock()
+    scheduler.server_args = ServerArgs(
+        model_path="unused", skip_server_warmup=skip_server_warmup
+    )
+
+    builder.post_scheduler_setup(scheduler, Mock())
+
+    assert warm_up_sessions.call_count == (0 if skip_server_warmup else 1)
+    assert builder.runner.capture_header_fusion.call_count == (
+        0 if skip_server_warmup else 1
+    )
+    assert scheduler.session_bridge.warmup_history_cut.call_count == int(is_cut_warmed)
 
 
 def test_dense_qwen3_decode_reads_static_decode_embeds_buffer(
@@ -2555,3 +2669,986 @@ def test_dense_static_decode_embeds_buffer_cuda_graph_replay_matches_eager(
     expected = model.head(fused_burst)
     max_abs = float((output_buf.float() - expected.float()).abs().max().item())
     assert max_abs <= 1e-4
+
+
+@dataclass(kw_only=True)
+class WindowHarness:
+    adapter: AmphionLiveThinkerAdapter
+    model: MinimalBackboneDouble
+    heads: DuplexHeads
+
+
+def make_window_harness(
+    window: AmphionLiveContextWindowConfig,
+    *,
+    spec: AmphionLiveSpec | None = None,
+    rotary_embedding: SimpleNamespace | None = None,
+) -> WindowHarness:
+    resolved_spec = make_test_spec() if spec is None else spec
+    tokenizer = WordChatTokenizer(bos_token_id=0)
+    model = MinimalBackboneDouble(vocab_size=128, hidden_size=resolved_spec.hidden_size)
+    heads = DuplexHeads(
+        hidden_size=resolved_spec.hidden_size,
+        encoder_dim=resolved_spec.encoder_dim,
+        fusion_dim=resolved_spec.fusion_dim,
+        fusion_window_frames=resolved_spec.fusion_window_frames,
+        open_user_norm=resolved_spec.open_user_norm,
+        yield_audio=resolved_spec.yield_audio,
+    ).eval()
+    adapter = AmphionLiveThinkerAdapter(
+        model,
+        heads,
+        spec=resolved_spec,
+        layout=make_test_layout(tokenizer),
+        tokenizer=tokenizer,
+        context_length=DEFAULT_CONTEXT_LENGTH,
+        default_idle_pause=False,
+        context_window=window,
+        rotary_embedding=(
+            neox_rotary_embedding(128, 128)
+            if rotary_embedding is None and window.sliding_window_mode != "off"
+            else rotary_embedding
+        ),
+    )
+    return WindowHarness(adapter=adapter, model=model, heads=heads)
+
+
+def neox_rotary_embedding(head_size: int, rotary_dim: int) -> SimpleNamespace:
+    """The cos_sin_cache rows of a Neox RoPE over the first rotary_dim dims, laid out as SGLang's RotaryEmbedding keeps them."""
+    # note (wangzihao): SGLang's RotaryEmbedding imports a vLLM kernel when no GPU is visible, so the tests build its cache rows.
+    angles = torch.outer(
+        torch.arange(4096, dtype=torch.float32),
+        1.0
+        / ROPE_THETA
+        ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / rotary_dim),
+    )
+    return SimpleNamespace(
+        head_size=head_size,
+        rotary_dim=rotary_dim,
+        is_neox_style=True,
+        cos_sin_cache=torch.cat((angles.cos(), angles.sin()), dim=-1),
+    )
+
+
+def frame_chunk(frame_index: int) -> TimedChunk:
+    return TimedChunk(
+        "audio", frame_index * 80.0, 80.0, frame_index, b"", format="pcm16", eos=False
+    )
+
+
+def frame_payload(
+    session_identity: SessionIdentity, frame_index: int, *, insert_words: int = 0
+) -> StagePayload:
+    return StagePayload(
+        f"{session_identity.id}-{frame_index}",
+        OmniRequest(inputs=None),
+        {
+            "encoder_frame": torch.full((16,), float(frame_index % 7) / 7.0),
+            "block_rms": 0.001,
+            "is_listening_speech": False,
+            "is_talking_over_speech": False,
+            "frame_index": frame_index,
+            "insert": (
+                {"role": "user", "text": " ".join(["word"] * insert_words)}
+                if insert_words
+                else None
+            ),
+            "eos": False,
+            "micro_timings": {},
+        },
+    )
+
+
+def build_frame_unit(
+    harness: WindowHarness,
+    session_identity: SessionIdentity,
+    frame_index: int,
+    *,
+    insert_words: int = 0,
+) -> AmphionLiveUnitRequestData:
+    """Queue an optional insert and build one frame unit as the session bridge does."""
+    chunk = frame_chunk(frame_index)
+    payload = frame_payload(session_identity, frame_index, insert_words=insert_words)
+    assert not harness.adapter.prepare_unit(
+        session_identity, chunk, payload
+    ).bypass_generation
+    return harness.adapter.build(session_identity, chunk, payload)
+
+
+def finish_frame_unit(
+    harness: WindowHarness,
+    session_identity: SessionIdentity,
+    unit: AmphionLiveUnitRequestData,
+) -> torch.Tensor:
+    """Prefill the unit's fusion rows and finish it; returns the rows it added to the session."""
+    materialize_prefill_fusion_batch(
+        [unit],
+        embed_layer=harness.model.get_input_embeddings(),
+        heads=harness.heads,
+        pad_token_id=harness.adapter.spec.pad_token_id,
+        fusion_history_len=harness.adapter.fusion_history_len,
+    )
+    state = harness.adapter.states[session_identity]
+    assert unit.prefill_plan is not None
+    new_positions = unit.prefill_plan.expected_new_positions
+    unit_rows = torch.cat(
+        slice_fusion_suffix(state, state.position_count - new_positions, new_positions)
+    )
+    harness.adapter.result(session_identity, unit)
+    return unit_rows
+
+
+def bridge_history_length(state: AmphionLiveSessionState) -> int:
+    """Tokens the streaming session puts ahead of the next unit: every KV position and the carried last sampled token."""
+    return 0 if state.position_count == 0 else state.position_count + 1
+
+
+@dataclass(kw_only=True)
+class RetainedSessionKV:
+    req_pool_idx: int
+    cache_protected_len: int
+    kv_committed_len: int
+    kv_allocated_len: int
+    holds_kv: bool = True
+
+    def set_row_len(self, end: int) -> None:
+        self.kv_committed_len = end
+        self.kv_allocated_len = end
+
+
+@pytest.mark.parametrize("variant", ["9b", "4b", "1_7b"])
+def test_variant_window_reaches_the_thinker_and_sizes_a_pool_for_every_session(
+    variant: str,
+) -> None:
+    """Each variant hands its window to the thinker, fits one session at its high watermark in the context, and sizes the KV pool for max_sessions of them; a partial window keeps the variant's own watermarks, which a dense variant used to lose to the 9B ones."""
+    config = Variants[variant](
+        model_path="unused", window={"sliding_window_mode": "basic"}
+    )
+    assert config.window == Variants[variant](model_path="unused").window
+    thinker_kwargs = config.stage_factory_kwargs("thinker")
+    window = AmphionLiveContextWindowConfig.model_validate(
+        {
+            field_name: thinker_kwargs[field_name]
+            for field_name in AmphionLiveContextWindowConfig.model_fields
+        }
+    )
+    assert window == config.window
+    builder = AmphionLiveThinkerEngineBuilder(
+        make_test_spec(), max_open_sessions=config.max_sessions, context_window=window
+    )
+    builder.layout = make_test_layout(MinimalChatTokenizer())
+    session_peak_tokens = window.window_high_tokens + max_burst_tokens(
+        len(builder.layout.header_ids), MAX_TOOL_TOKENS
+    )
+
+    assert session_peak_tokens <= DEFAULT_CONTEXT_LENGTH
+    assert (
+        builder.generation_defaults(dtype="bfloat16")["max_total_tokens"]
+        >= config.max_sessions * session_peak_tokens
+    )
+
+
+@pytest.mark.parametrize("rotary_dims", [(64, 64), (64, 32)])
+def test_windowed_builder_needs_every_rotary_module_to_share_one_rope_cache(
+    monkeypatch: pytest.MonkeyPatch, rotary_dims: tuple[int, int]
+) -> None:
+    """A cut re-encodes every layer's keys with one cos_sin_cache, so a windowed builder refuses rotary modules that disagree instead of corrupting the other layers' keys."""
+    monkeypatch.setattr(DuplexHeads, "from_spec", Mock())
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(hidden_size=32)
+    model.get_input_embeddings = lambda: torch.nn.Embedding(4, 32)
+    model.layers = torch.nn.ModuleList()
+    for rotary_dim in rotary_dims:
+        rotary_embedding = RotaryEmbedding.__new__(RotaryEmbedding)
+        torch.nn.Module.__init__(rotary_embedding)
+        rotary_embedding.rotary_dim = rotary_dim
+        rotary_embedding.is_neox_style = True
+        rotary_embedding.cos_sin_cache = torch.zeros(16, rotary_dim)
+        model.layers.append(rotary_embedding)
+    builder = AmphionLiveThinkerEngineBuilder(make_test_spec())
+    builder.tokenizer = WordChatTokenizer()
+    builder.layout = make_test_layout(builder.tokenizer)
+
+    if rotary_dims[0] == rotary_dims[1]:
+        builder.make_adapters(model)
+        assert builder.adapter.rotary_embedding is model.layers[0]
+    else:
+        with pytest.raises(ValueError, match="share one RoPE rotary_dim"):
+            builder.make_adapters(model)
+
+
+def test_window_watermarks_too_close_to_hold_a_cut_are_refused() -> None:
+    with pytest.raises(ValidationError, match="window_low_tokens"):
+        AmphionLiveContextWindowConfig(window_high_tokens=512, window_low_tokens=448)
+    AmphionLiveContextWindowConfig(
+        sliding_window_mode="off", window_high_tokens=512, window_low_tokens=448
+    )
+
+
+def make_attention_kv_cache(**options: str) -> MHATokenToKVPool:
+    return MHATokenToKVPool(
+        size=64,
+        page_size=1,
+        dtype=torch.bfloat16,
+        head_num=2,
+        head_dim=128,
+        layer_num=2,
+        device="cpu",
+        enable_memory_saver=False,
+        **options,
+    )
+
+
+def hybrid_pool_over(kv_cache: MHATokenToKVPool) -> HybridLinearKVPool:
+    hybrid_pool = HybridLinearKVPool.__new__(HybridLinearKVPool)
+    hybrid_pool.full_kv_pool = kv_cache
+    return hybrid_pool
+
+
+@pytest.mark.parametrize(
+    ("kv_cache", "pool_tokens", "refusal"),
+    [
+        (make_attention_kv_cache(), 64, None),
+        (hybrid_pool_over(make_attention_kv_cache()), 64, None),
+        (make_attention_kv_cache(), 63, "fewer than the 64"),
+        (make_attention_kv_cache(kv_cache_layout="hnd"), 64, "NHD layout"),
+    ],
+    ids=["dense", "hybrid_attention_pool", "pool_too_small", "hnd"],
+)
+def test_windowed_thinker_refuses_a_kv_cache_it_cannot_cut_or_fill(
+    kv_cache: MHATokenToKVPool | HybridLinearKVPool,
+    pool_tokens: int,
+    refusal: str | None,
+) -> None:
+    """A hybrid pool is checked through its attention pool, and a pool short of every session's ceiling fails at startup instead of mid-call."""
+    if refusal is None:
+        check_context_window_kv_cache(
+            attention_kv_cache(kv_cache),
+            pool_tokens=pool_tokens,
+            required_pool_tokens=64,
+        )
+    else:
+        with pytest.raises(ValueError, match=refusal):
+            check_context_window_kv_cache(
+                attention_kv_cache(kv_cache),
+                pool_tokens=pool_tokens,
+                required_pool_tokens=64,
+            )
+
+
+class CutWaveScheduler:
+    """Scheduler surface the cut-wave admission reads; a cutting unit lets its siblings reach the inbox mid-admission."""
+
+    def __init__(
+        self,
+        sibling_request_ids: list[str],
+        cut_request_id: str,
+        *,
+        tp_size: int,
+        is_paused: bool,
+    ) -> None:
+        self.session_bridge = SimpleNamespace(history_cut_count=0)
+        self.tp_size = tp_size
+        self.pause_state = SimpleNamespace(paused=is_paused)
+        self.inbox: list[str] = []
+        self.sibling_request_ids = sibling_request_ids
+        self.cut_request_id = cut_request_id
+        self.admitted_request_ids: list[str] = []
+
+    def recv_requests(self) -> list[str]:
+        drained = self.inbox
+        self.inbox = []
+        return drained
+
+    def take_deferred_request_payloads(self) -> list[str]:
+        return []
+
+    def process_input_requests(self, recv_reqs: list[str]) -> None:
+        for request_id in recv_reqs:
+            self.admitted_request_ids.append(request_id)
+            if request_id == self.cut_request_id:
+                self.session_bridge.history_cut_count += 1
+                self.inbox.extend(self.sibling_request_ids)
+            else:
+                pass
+
+
+@pytest.mark.parametrize(
+    ("is_cut_wave", "tp_size", "is_paused", "is_redrained"),
+    [
+        (True, 1, False, True),
+        (False, 1, False, False),
+        (True, 2, False, False),
+        (True, 1, True, False),
+    ],
+    ids=["cut", "no_cut", "multi_rank", "paused"],
+)
+def test_units_arriving_during_a_history_cut_join_the_same_admission_pass(
+    is_cut_wave: bool, tp_size: int, is_paused: bool, is_redrained: bool
+) -> None:
+    """A cut used to strand the wave's later units for a second prefill batch; on one unpaused TP rank they now join the pass before the next batch forms."""
+    siblings = [f"unit-{index}" for index in range(2, 16)]
+    scheduler = CutWaveScheduler(
+        siblings,
+        "unit-1" if is_cut_wave else "no-cut",
+        tp_size=tp_size,
+        is_paused=is_paused,
+    )
+    if not is_cut_wave:
+        scheduler.inbox.extend(siblings)
+    else:
+        pass
+
+    OmniScheduler.process_input_and_cut_wave_requests(scheduler, ["unit-0", "unit-1"])
+
+    if is_redrained:
+        assert scheduler.admitted_request_ids == ["unit-0", "unit-1", *siblings]
+        assert scheduler.inbox == []
+    else:
+        assert scheduler.admitted_request_ids == ["unit-0", "unit-1"]
+        assert scheduler.inbox == siblings
+
+
+def open_hybrid_session(
+    harness: WindowHarness, session_identity: SessionIdentity
+) -> AmphionLiveUnitRequestData:
+    """Open a hybrid session and build its system_prefix opening unit as the session bridge does."""
+    request = OmniRequest(inputs=None, params={"mode": "qa"})
+    opening = harness.adapter.open(session_identity, request)
+    assert opening is not None
+    prefix = harness.adapter.build(
+        session_identity, opening, StagePayload(session_identity.id, request, None)
+    )
+    assert prefix.phase == "system_prefix" and prefix.prefill_plan is None
+    return prefix
+
+
+@pytest.mark.parametrize("model_type", ["qwen3_5_text", "qwen3"])
+def test_history_cuts_keep_the_pinned_system_prompt_and_newest_unit_aligned_with_the_session(
+    model_type: ModelArchitectureType,
+) -> None:
+    """A hybrid opening prefills exactly the system prompt and a dense first frame splits it off; either way repeated cuts drop whole old units, keep the pinned rows and the newest unit, and leave the fusion rows on the session positions."""
+    torch.manual_seed(11)
+    harness = make_window_harness(
+        AmphionLiveContextWindowConfig(window_high_tokens=256, window_low_tokens=128),
+        spec=replace(make_test_spec(), model_type=model_type),
+    )
+    adapter = harness.adapter
+    session_identity = SessionIdentity("pinned-prefix")
+    if adapter.spec.is_hybrid_backbone:
+        prefix = open_hybrid_session(harness, session_identity)
+        assert (
+            adapter.plan_history_cut(
+                session_identity, prefix, 0, DEFAULT_CONTEXT_LENGTH
+            )
+            is None
+        )
+        assert adapter.result(session_identity, prefix).data == {"opened": True}
+    else:
+        adapter.open(session_identity, OmniRequest(inputs=None, params={"mode": "qa"}))
+    state = adapter.states[session_identity]
+    system_length = len(state.system_ids)
+
+    frame_index = 0
+    while state.history_cut_count < 2:
+        assert frame_index < 64, "the window never cut"
+        unit = build_frame_unit(harness, session_identity, frame_index, insert_words=20)
+        newest_unit_rows = (
+            state.completed_unit_fusion_rows[-1]
+            if state.completed_unit_fusion_rows
+            else None
+        )
+        cut = adapter.plan_history_cut(
+            session_identity, unit, bridge_history_length(state), DEFAULT_CONTEXT_LENGTH
+        )
+        if cut is not None:
+            assert cut.ranges[0][0] == state.unit_starts[0] == system_length
+            adapter.on_history_cut(session_identity, cut)
+            assert state.completed_unit_fusion_rows[-1] is newest_unit_rows
+        else:
+            pass
+        finish_frame_unit(harness, session_identity, unit)
+        pinned_rows = state.pinned_fusion_rows
+        assert pinned_rows is not None and int(pinned_rows.shape[0]) == system_length
+        unit_lengths = [int(rows.shape[0]) for rows in state.completed_unit_fusion_rows]
+        assert state.unit_starts == [
+            system_length + sum(unit_lengths[:unit_index])
+            for unit_index in range(len(unit_lengths))
+        ]
+        assert state.position_count == system_length + sum(unit_lengths)
+        assert torch.equal(
+            torch.cat(slice_fusion_suffix(state, 0, state.position_count)),
+            torch.cat([pinned_rows, *state.completed_unit_fusion_rows]),
+        )
+        frame_index += 1
+
+
+@pytest.mark.parametrize("min_user_speech_frames", [3, MAX_VAD_HISTORY_BLOCKS + 44])
+def test_frames_completed_without_generation_keep_a_bounded_voice_history_covering_a_speech_run(
+    min_user_speech_frames: int,
+) -> None:
+    """Idle-paused and audio-only frames record voice activity in a bounded history; a min_user_speech_frames past the default bound used to be trimmed below one whole run, so a long user turn never counted."""
+    adapter = make_session_adapter()
+    session_identity = SessionIdentity("bypass-vad-bound")
+    adapter.open(session_identity, OmniRequest(None, params={"system_ids": [1]}))
+    state = adapter.states[session_identity]
+    state.decode_preset = replace(
+        state.decode_preset, min_user_speech_frames=min_user_speech_frames
+    )
+    state.is_idle_paused = True
+    chunk = TimedChunk("audio", 0, 80, 0, b"pcm")
+    block_count = 4 * MAX_VAD_HISTORY_BLOCKS + 1
+    for block_index in range(block_count):
+        adapter.complete_without_generation(
+            session_identity,
+            chunk,
+            StagePayload(
+                str(block_index),
+                OmniRequest(None),
+                {
+                    "encoder_frame": (
+                        torch.zeros(adapter.spec.encoder_dim)
+                        if block_index % 4
+                        else None
+                    ),
+                    "is_listening_speech": True,
+                    "is_talking_over_speech": True,
+                },
+            ),
+        )
+        assert state.user_speech_run(block_index, 0, min_user_speech_frames) == min(
+            block_index + 1, min_user_speech_frames
+        )
+
+    assert len(state.block_listening) < 2 * max(
+        MAX_VAD_HISTORY_BLOCKS, min_user_speech_frames + 17
+    )
+    assert state.block_history_base_index + len(state.block_listening) == block_count
+    assert not state.is_speech_at(0)
+
+
+def test_consecutive_large_inserts_are_refused_before_the_window_overflows() -> None:
+    """A second 2000-token insert after a 2048-token system prompt and first insert left the newest unit alone past the high watermark, where no cut could reach; the insert, the unit and the cut plan now refuse it before any state changes."""
+    harness = make_window_harness(
+        AmphionLiveContextWindowConfig(window_high_tokens=4096, window_low_tokens=2560)
+    )
+    adapter = harness.adapter
+    session_identity = SessionIdentity("large-inserts")
+    adapter.open(
+        session_identity,
+        OmniRequest(inputs=None, params={"mode": "qa", "system_ids": [1] * 2048}),
+    )
+    state = adapter.states[session_identity]
+    envelope_tokens = len(adapter.layout.message_token_ids("user", "word")) - 1
+    insert_words = 2000 - envelope_tokens
+    finish_frame_unit(
+        harness,
+        session_identity,
+        build_frame_unit(harness, session_identity, 0, insert_words=insert_words),
+    )
+    assert state.position_count == 2048 + 2000 + 1
+    positions_before = state.position_count
+    blocks_before = list(state.block_listening)
+    unit_starts_before = list(state.unit_starts)
+
+    with pytest.raises(ValueError, match="limit for one frame"):
+        build_frame_unit(harness, session_identity, 1, insert_words=insert_words)
+    assert state.pending_inserts == []
+
+    queued_insert = adapter.layout.message_token_ids(
+        "user", " ".join(["word"] * insert_words)
+    )
+    state.pending_inserts = [queued_insert]
+    with pytest.raises(ContextExhaustedError, match="high watermark"):
+        build_frame_unit(harness, session_identity, 1)
+    assert state.pending_inserts == [queued_insert]
+    assert state.unit_rollback is None
+    state.pending_inserts = []
+
+    unit = build_frame_unit(harness, session_identity, 1)
+    with pytest.raises(ContextExhaustedError, match="history capacity"):
+        adapter.plan_history_cut(
+            session_identity, unit, bridge_history_length(state), 1024
+        )
+    assert state.unit_starts == unit_starts_before
+    assert state.position_count == positions_before
+    assert state.block_listening[:-1] == blocks_before
+
+
+def native_session_with_history(session_id: str, history_length: int) -> Session:
+    """A streaming SGLang session that finished one request over history_length prompt tokens."""
+    native_session = Session(0, session_id, streaming=True)
+    history_ids = array("q", [1] * history_length)
+    history_request = native_session.create_req(
+        TokenizedGenerateReqInput(
+            rid=f"{session_id}-history",
+            input_text=None,
+            input_ids=history_ids,
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            session_params=SessionParams(id=session_id),
+        ),
+        None,
+        1000,
+    )
+    history_request.output_ids = [2]
+    history_request.full_untruncated_fill_ids = history_ids
+    native_session.finish_req(history_request)
+    return native_session
+
+
+def test_hybrid_session_that_lost_its_kv_after_a_cut_fails_alone_at_admission() -> None:
+    """A hybrid session that lost its KV after a cut used to fail inside the prefill batch, which aborted every healthy session sharing it; it now fails at its own admission while a sibling admits normally."""
+    harness = make_window_harness(
+        AmphionLiveContextWindowConfig(window_high_tokens=256, window_low_tokens=128),
+        spec=replace(make_test_spec(), model_type="qwen3_5_text"),
+    )
+    adapter = harness.adapter
+    lost, healthy = SessionIdentity("lost"), SessionIdentity("healthy")
+    native_sessions: dict[str, Session] = {}
+    records: dict[str, RetainedSessionKV] = {}
+    for session_identity in (lost, healthy):
+        adapter.result(session_identity, open_hybrid_session(harness, session_identity))
+        for frame_index in range(2):
+            finish_frame_unit(
+                harness,
+                session_identity,
+                build_frame_unit(harness, session_identity, frame_index),
+            )
+        position_count = adapter.states[session_identity].position_count
+        native_sessions[session_identity.id] = native_session_with_history(
+            session_identity.id, position_count
+        )
+        records[session_identity.id] = RetainedSessionKV(
+            req_pool_idx=0,
+            cache_protected_len=0,
+            kv_committed_len=position_count,
+            kv_allocated_len=position_count,
+            holds_kv=session_identity == healthy,
+        )
+    adapter.states[lost].history_cut_count = 1
+    scheduler = Mock(spec=OmniScheduler)
+    scheduler.max_req_len = DEFAULT_CONTEXT_LENGTH
+    scheduler.model_config = SimpleNamespace(vocab_size=128)
+    scheduler.tree_cache = SimpleNamespace(session_records=lambda: records)
+    scheduler.session_controller = SimpleNamespace(get=native_sessions.get)
+    scheduler.deferred_request_payloads = {}
+    scheduler.active_session_unit = MethodType(
+        OmniScheduler.active_session_unit, scheduler
+    )
+    bridge = ARSessionBridge(scheduler, adapter)
+    scheduler.session_bridge = bridge
+    unit_data: dict[SessionIdentity, AmphionLiveUnitRequestData] = {}
+    for session_identity in (lost, healthy):
+        bridge.sessions[session_identity.id] = BridgeSession(
+            session_identity=session_identity
+        )
+        bridge.accept(
+            frame_payload(session_identity, 2),
+            SessionOperation("append", session_identity, ("thinker",), frame_chunk(2)),
+        )
+        unit_data[session_identity] = build_frame_unit(harness, session_identity, 2)
+    lost_state = adapter.states[lost]
+    lost_positions_before = lost_state.position_count
+    lost_history_before = native_sessions[lost.id].committed_origin_len
+
+    lost_payload = unit_data[lost].stage_payload
+    assert lost_payload is not None
+    OmniScheduler.enqueue_built_request(scheduler, lost_payload, False, unit_data[lost])
+    healthy_payload = unit_data[healthy].stage_payload
+    assert healthy_payload is not None
+    bridge.create_session_request(healthy_payload, unit_data[healthy])
+
+    request_id, error = scheduler.emit_request_error.call_args.args
+    assert request_id == lost_payload.request_id
+    assert isinstance(error, ContextExhaustedError)
+    assert "lost KV state after a history cut" in str(error)
+    scheduler.emit_request_error.assert_called_once()
+    assert lost_state.position_count == lost_positions_before
+    assert lost_state.unit_rollback is None
+    assert native_sessions[lost.id].committed_origin_len == lost_history_before
+    assert list(bridge.units_by_request_id) == [healthy_payload.request_id]
+    assert bridge.sessions[lost.id].unit is None
+    healthy_unit = bridge.units_by_request_id[healthy_payload.request_id]
+    assert healthy_unit.session_request is not None
+    assert unit_data[healthy].session_history_length == bridge_history_length(
+        adapter.states[healthy]
+    )
+
+
+def abort_session_unit(
+    adapter: AmphionLiveThinkerAdapter, session_identity: SessionIdentity
+) -> None:
+    adapter.on_abort(
+        session_identity,
+        SessionUnit(
+            request_id="aborted",
+            session_identity=session_identity,
+            stages=(),
+            chunk=frame_chunk(0),
+        ),
+    )
+
+
+@pytest.mark.parametrize("is_after_cut", [False, True])
+def test_aborted_unit_retries_like_it_never_ran_and_keeps_a_committed_cut(
+    is_after_cut: bool,
+) -> None:
+    """An abort after prefill fusion left the frame in the barge-in replay history, and an abort after the unit's cut must keep the cut whose KV is gone; the retried unit now leaves the session as if the abort never happened."""
+    window = AmphionLiveContextWindowConfig(
+        sliding_window_mode="basic" if is_after_cut else "off",
+        window_high_tokens=256,
+        window_low_tokens=128,
+    )
+    torch.manual_seed(3)
+    reference = make_window_harness(window)
+    torch.manual_seed(3)
+    aborted = make_window_harness(window)
+    pair = (reference, aborted)
+    session_identity = SessionIdentity("rollback")
+    for harness in pair:
+        harness.adapter.open(
+            session_identity, OmniRequest(inputs=None, params={"mode": "qa"})
+        )
+    for frame_index in range(64):
+        units = [
+            build_frame_unit(harness, session_identity, frame_index, insert_words=30)
+            for harness in pair
+        ]
+        cuts = [
+            harness.adapter.plan_history_cut(
+                session_identity,
+                unit,
+                bridge_history_length(harness.adapter.states[session_identity]),
+                DEFAULT_CONTEXT_LENGTH,
+            )
+            for harness, unit in zip(pair, units)
+        ]
+        assert cuts[0] == cuts[1]
+        if cuts[0] is not None or (frame_index == 3 and not is_after_cut):
+            break
+        else:
+            for harness, unit in zip(pair, units):
+                finish_frame_unit(harness, session_identity, unit)
+    [cut, _] = cuts
+    state = aborted.adapter.states[session_identity]
+    positions_before = state.position_count
+    for harness, unit in zip(pair, units):
+        if cut is not None:
+            harness.adapter.on_history_cut(session_identity, cut)
+        else:
+            pass
+        materialize_prefill_fusion_batch(
+            [unit],
+            embed_layer=harness.model.get_input_embeddings(),
+            heads=harness.heads,
+            pad_token_id=harness.adapter.spec.pad_token_id,
+            fusion_history_len=harness.adapter.fusion_history_len,
+        )
+
+    abort_session_unit(aborted.adapter, session_identity)
+    retried_unit = build_frame_unit(aborted, session_identity, frame_index)
+
+    assert (cut is not None) == is_after_cut
+    assert state.position_count == positions_before - (0 if cut is None else cut.length)
+    assert state.history_cut_count == int(is_after_cut)
+    assert (
+        aborted.adapter.plan_history_cut(
+            session_identity,
+            retried_unit,
+            bridge_history_length(state),
+            DEFAULT_CONTEXT_LENGTH,
+        )
+        is None
+    )
+    finish_frame_unit(aborted, session_identity, retried_unit)
+    reference.adapter.result(session_identity, units[0])
+    expected = reference.adapter.states[session_identity]
+    assert state.position_count == expected.position_count
+    assert state.unit_starts == expected.unit_starts
+    assert state.block_listening == expected.block_listening
+    assert [(frame, closed) for frame, _, closed in state.recent_users] == [
+        (frame, closed) for frame, _, closed in expected.recent_users
+    ]
+    assert all(
+        torch.equal(user, expected_user)
+        for (_, user, _), (_, expected_user, _) in zip(
+            state.recent_users, expected.recent_users
+        )
+    )
+    assert torch.equal(state.fusion_history, expected.fusion_history)
+    assert torch.equal(
+        torch.cat(slice_fusion_suffix(state, 0, state.position_count)),
+        torch.cat(slice_fusion_suffix(expected, 0, expected.position_count)),
+    )
+
+
+def test_unit_aborted_mid_reply_header_restores_the_reply_and_header_state() -> None:
+    """An abort while a reply header decoded left the header open and the reply grown, so the retried frame continued tokens the session never kept."""
+    harness = make_window_harness(WINDOW_OFF)
+    session_identity = SessionIdentity("rollback-mid-header")
+    harness.adapter.open(
+        session_identity, OmniRequest(inputs=None, params={"mode": "qa"})
+    )
+    state = harness.adapter.states[session_identity]
+    finish_frame_unit(
+        harness, session_identity, build_frame_unit(harness, session_identity, 0)
+    )
+    state.active_reply = ActiveReplyState(reply_id=1, start_frame=0, token_ids=[30])
+    state.recent_yield_probs = [0.1]
+    build_frame_unit(harness, session_identity, 1)
+    header_state = (
+        state.in_header,
+        state.is_open,
+        state.yield_pending,
+        state.prev_token_id,
+        state.reply_counter,
+        list(state.recent_yield_probs),
+    )
+    assert state.active_reply is not None
+    state.active_reply.token_ids.append(31)
+    state.in_header = state.is_open = state.yield_pending = True
+    state.prev_token_id = harness.adapter.spec.im_start_token_id
+    state.reply_counter += 1
+    state.recent_yield_probs.append(0.9)
+    state.yielded_reply_ids.append(1)
+
+    abort_session_unit(harness.adapter, session_identity)
+
+    assert state.active_reply == ActiveReplyState(
+        reply_id=1, start_frame=0, token_ids=[30]
+    )
+    assert header_state == (
+        state.in_header,
+        state.is_open,
+        state.yield_pending,
+        state.prev_token_id,
+        state.reply_counter,
+        state.recent_yield_probs,
+    )
+    assert list(state.yielded_reply_ids) == []
+
+
+def test_a_failed_hybrid_opening_closes_the_session_once_and_reopens_clean() -> None:
+    """A failed hybrid opening unit closes its session exactly once and drops its state, so a fresh open of the same session id starts clean."""
+    adapter = make_window_harness(
+        WINDOW_OFF, spec=replace(make_test_spec(), model_type="qwen3_5_text")
+    ).adapter
+    scheduler = Mock(spec=OmniScheduler)
+    scheduler.max_running_requests = 4
+    scheduler.session_controller = Mock()
+    scheduler.session_controller.open.return_value = SimpleNamespace(success=True)
+    scheduler.session_controller.get.return_value = None
+    scheduler.tree_cache = SimpleNamespace(session_records=lambda: {})
+    scheduler.deferred_request_payloads = {}
+    scheduler.active_session_unit = MethodType(
+        OmniScheduler.active_session_unit, scheduler
+    )
+    bridge = ARSessionBridge(scheduler, adapter)
+    scheduler.session_bridge = bridge
+    error = ValueError("prefill rejected")
+    bridge.create_session_request = Mock(side_effect=error)
+    session_identity = SessionIdentity("opening-failure")
+    request = OmniRequest(inputs=None, params={"mode": "qa"})
+    opening = StagePayload(session_identity.id, request, None)
+    operation = SessionOperation("open", session_identity, ("thinker",))
+    assert bridge.apply_operation(opening, operation) == []
+    opening_chunk = bridge.units_by_request_id[session_identity.id].chunk
+    opening_data = adapter.build(session_identity, opening_chunk, opening)
+
+    OmniScheduler.enqueue_built_request(scheduler, opening, False, opening_data)
+
+    scheduler.emit_request_error.assert_called_once_with(opening.request_id, error)
+    assert not bridge.units_by_request_id and not bridge.sessions
+    assert session_identity not in adapter.states
+    scheduler.session_controller.close.assert_called_once()
+    reopened_identity = replace(session_identity, open_index=2)
+    reopen_operation = SessionOperation("open", reopened_identity, ("thinker",))
+    assert (
+        bridge.apply_operation(StagePayload("reopen", request, None), reopen_operation)
+        == []
+    )
+    assert adapter.states[reopened_identity].position_count == 0
+    assert list(bridge.units_by_request_id) == ["reopen"]
+
+
+@pytest.mark.parametrize(
+    ("model_type", "high_tokens"), [("qwen3", 4096), ("qwen3_5_text", 12288)]
+)
+def test_builders_and_the_factory_default_to_their_backbone_watermarks(
+    monkeypatch: pytest.MonkeyPatch, model_type: ModelArchitectureType, high_tokens: int
+) -> None:
+    """A dense builder without a window and a factory without watermarks used to take the 9B 12288-token high watermark; each now takes its backbone's own, and builders share no window."""
+    spec = replace(make_test_spec(), model_type=model_type)
+    builder = AmphionLiveThinkerEngineBuilder(spec)
+    assert builder.context_window.window_high_tokens == high_tokens
+    assert (
+        builder.context_window
+        is not AmphionLiveThinkerEngineBuilder(spec).context_window
+    )
+    monkeypatch.setattr(AmphionLiveSpec, "from_model_dir", Mock(return_value=spec))
+    build = create_autospec(AmphionLiveThinkerEngineBuilder.build, return_value=Mock())
+    monkeypatch.setattr(AmphionLiveThinkerEngineBuilder, "build", build)
+
+    create_thinker_scheduler("unused", window_low_tokens=1024)
+
+    built_window = build.call_args.args[0].context_window
+    assert (built_window.window_high_tokens, built_window.window_low_tokens) == (
+        high_tokens,
+        1024,
+    )
+
+
+def test_fusion_suffix_matches_the_full_history_tail_for_every_split() -> None:
+    """The suffix fed to prefill is exactly the tail of the pinned, completed and in-flight rows for every cached and uncached split."""
+    full_history = torch.randn(15, 4, generator=torch.Generator().manual_seed(0))
+    pinned_rows, *unit_rows = torch.split(full_history, [3, 5, 1, 2, 2, 1, 1])
+    state = AmphionLiveSessionState(
+        mode="qa",
+        decode_preset=make_test_spec().decode_preset,
+        system_ids=[1, 2, 3],
+        prev_token_id=0,
+        position_count=15,
+        pinned_fusion_rows=pinned_rows,
+        completed_unit_fusion_rows=unit_rows[:3],
+        in_flight_fusion_rows=unit_rows[3:],
+    )
+
+    for cached_positions in range(state.position_count):
+        uncached_positions = state.position_count - cached_positions
+        assert torch.equal(
+            torch.cat(slice_fusion_suffix(state, cached_positions, uncached_positions)),
+            full_history[cached_positions:],
+        )
+    with pytest.raises(RuntimeError, match="not aligned"):
+        slice_fusion_suffix(state, 0, state.position_count + 1)
+
+
+def start_header_continuation(
+    harness: WindowHarness, session_identity: SessionIdentity, frame_index: int
+) -> AmphionLiveUnitRequestData:
+    """Prefill one frame unit and answer it early, as a reply header that keeps decoding in the same unit does."""
+    unit = build_frame_unit(harness, session_identity, frame_index)
+    materialize_prefill_fusion_batch(
+        [unit],
+        embed_layer=harness.model.get_input_embeddings(),
+        heads=harness.heads,
+        pad_token_id=harness.adapter.spec.pad_token_id,
+        fusion_history_len=harness.adapter.fusion_history_len,
+    )
+    unit.phase = "header_burst"
+    unit.header_step_index = 0
+    assert harness.adapter.early_result(session_identity, unit) is not None
+    return unit
+
+
+def decode_header_rows(state: AmphionLiveSessionState, row_count: int) -> None:
+    for _ in range(row_count):
+        state.in_flight_fusion_rows.append(torch.randn(1, 32))
+        state.position_count += 1
+
+
+def test_an_early_answered_unit_commits_its_header_continuation_as_one_cuttable_unit() -> (
+    None
+):
+    """An early result used to commit the frame rows while the header kept decoding, splitting one session unit in two and dropping its rollback; the frame and its header rows now commit together at the continuation's end, and later cuts drop whole units."""
+    torch.manual_seed(7)
+    harness = make_window_harness(
+        AmphionLiveContextWindowConfig(window_high_tokens=256, window_low_tokens=128)
+    )
+    adapter = harness.adapter
+    session_identity = SessionIdentity("continuation-cut")
+    adapter.open(session_identity, OmniRequest(inputs=None, params={"mode": "qa"}))
+    state = adapter.states[session_identity]
+    system_length = len(state.system_ids)
+    finish_frame_unit(
+        harness, session_identity, build_frame_unit(harness, session_identity, 0)
+    )
+    committed_units = len(state.unit_starts)
+    unit = start_header_continuation(harness, session_identity, 1)
+    frame_rows = sum(int(rows.shape[0]) for rows in state.in_flight_fusion_rows)
+    assert len(state.unit_starts) == committed_units
+    assert state.unit_rollback is not None
+    decode_header_rows(state, 4)
+
+    adapter.finish_continuation(unit)
+
+    assert state.unit_rollback is None and not state.in_flight_fusion_rows
+    assert len(state.unit_starts) == committed_units + 1
+    assert int(state.completed_unit_fusion_rows[-1].shape[0]) == frame_rows + 4
+    assert state.unit_starts[-1] + frame_rows + 4 == state.position_count
+    frame_index = 2
+    while state.history_cut_count == 0:
+        assert frame_index < 64, "the window never cut"
+        next_unit = build_frame_unit(
+            harness, session_identity, frame_index, insert_words=30
+        )
+        cut = adapter.plan_history_cut(
+            session_identity,
+            next_unit,
+            bridge_history_length(state),
+            DEFAULT_CONTEXT_LENGTH,
+        )
+        if cut is not None:
+            adapter.on_history_cut(session_identity, cut)
+        else:
+            pass
+        finish_frame_unit(harness, session_identity, next_unit)
+        frame_index += 1
+    unit_lengths = [int(rows.shape[0]) for rows in state.completed_unit_fusion_rows]
+    assert state.position_count == system_length + sum(unit_lengths)
+    assert state.unit_starts == [
+        system_length + sum(unit_lengths[:unit_index])
+        for unit_index in range(len(unit_lengths))
+    ]
+    assert (
+        int(torch.cat(slice_fusion_suffix(state, 0, state.position_count)).shape[0])
+        == state.position_count
+    )
+
+
+def test_aborts_around_a_header_continuation_roll_back_the_unit_and_keep_one_opening() -> (
+    None
+):
+    """An abort mid-continuation used to find the rollback already cleared by the early result, leaving the frame's rows counted; it now hands back the whole unit, and an aborted next unit keeps the deferred opening only until a payload carried it."""
+    harness = make_window_harness(WINDOW_OFF)
+    adapter = harness.adapter
+    session_identity = SessionIdentity("continuation-abort")
+    adapter.open(session_identity, OmniRequest(inputs=None, params={"mode": "qa"}))
+    state = adapter.states[session_identity]
+    finish_frame_unit(
+        harness, session_identity, build_frame_unit(harness, session_identity, 0)
+    )
+    positions_before = state.position_count
+    unit_starts_before = list(state.unit_starts)
+    start_header_continuation(harness, session_identity, 1)
+    decode_header_rows(state, 2)
+
+    abort_session_unit(adapter, session_identity)
+
+    assert state.position_count == positions_before
+    assert state.unit_starts == unit_starts_before
+    assert not state.in_flight_fusion_rows and state.unit_rollback is None
+    adapter.finish_continuation(start_header_continuation(harness, session_identity, 1))
+    opening = state.deferred_opening
+    assert opening is not None
+    materialize_prefill_fusion_batch(
+        [build_frame_unit(harness, session_identity, 2)],
+        embed_layer=harness.model.get_input_embeddings(),
+        heads=harness.heads,
+        pad_token_id=adapter.spec.pad_token_id,
+        fusion_history_len=adapter.fusion_history_len,
+    )
+    abort_session_unit(adapter, session_identity)
+    assert state.deferred_opening is opening
+    start_header_continuation(harness, session_identity, 2)
+    assert state.deferred_opening is None
+    abort_session_unit(adapter, session_identity)
+    assert state.deferred_opening is None

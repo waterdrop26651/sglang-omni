@@ -52,6 +52,13 @@ For `AmphionLive-1.0-4B` and `AmphionLive-1.0-1.7B` (`Qwen3` full-attention), SG
 - The acoustic tail stores each request’s conditional and unconditional DiT rows together. Contiguous slots use KV views in eager mode. CUDA graphs use views for contiguous prefixes and indexed access for other slot layouts. Each request shares one semantic encoder slot across both branches.
 - The runner stages EOS flags before sampling and reads them after feedback encoding. For fixed preroll patches, the tail advances the random generator and updates conditioning. It skips a full DiT solve when every row in the same history-length group has a known patch. Cached steps still run to update persistent KV.
 
+### 5. High-Concurrency Sliding-Window Context Management (`history_cut.py`, `history_cut_kernels.py`, `omni_scheduler.py`, `thinker.py`)
+
+- **Burst-reserved KV budget with fail-fast validation.** Each windowed session reserves `window_high_tokens + max_burst_tokens + 32` KV slots (`max_burst_tokens` = reply header + `MAX_TOOL_TOKENS=512` + 4 control tokens), so a session at its high watermark can always admit a full reply burst; startup refuses a Thinker KV pool that cannot hold `max_sessions` such sessions, a non-NHD or block-quantized KV cache, or rotary layers that do not share one RoPE cache, with a `ValueError` naming the remedy.
+- **Lockstep auxiliary state compaction and rollback.** A history cut drops whole frame units in lockstep from SGLang's streaming session (token ids, KV rows, embedding spans) and from the adapter's per-unit fusion rows and `unit_starts`, keeping the system prompt rows pinned and never cutting the newest unit; the VAD ring (`MAX_VAD_HISTORY_BLOCKS=256`) and `pending_inserts` stay bounded. A unit abort restores a shallow `replace()` snapshot of the session state, leaving `CROSS_UNIT_STATE_FIELDS` (including committed cuts) untouched.
+- **Cut-wave inbox re-drain.** On a single non-paused rank, `OmniScheduler.process_input_and_cut_wave_requests` re-drains the inbox once after a cut, so sibling frames that arrived while the cut ran stay in one prefill batch instead of splitting into unseen batch sizes.
+- **Zero-scratch multi-layer fused Triton KV compaction.** `history_cut_kernels.py` moves the retained K/V rows of every layer and re-encodes full or partial Neox RoPE keys in place, bit-identical to the eager PyTorch path, which remains the fallback for unsupported layouts. `NeoxKeyPositionShifter` shares the path with MiniCPM-o, and `history_cut.py` targets the attention pool of a `HybridLinearKVPool` for the 9B hybrid backbone.
+
 ## Export and Serving
 
 ### Export a Self-Contained Bundle
@@ -85,9 +92,11 @@ sgl-omni serve \
 
 For Hopper/H20 FP8 serving or dedicated-GPU Talker placement, set `quantization: fp8` and/or update `stages.talker.gpu` in the YAML config.
 
-## Validation Summary (A100-80GB, `ode_steps=10`)
+## Validation Summary
 
-### Full Full-Duplex-Bench v1.0 + v1.5 Accuracy Parity (1,225 / 1,225 Samples, 9B)
+Each table names its hardware; tables measured on different GPUs are never compared with each other. Unless noted, runs use `ode_steps=10`.
+
+### Full Full-Duplex-Bench v1.0 + v1.5 Accuracy Parity (A100-80GB, 1,225 / 1,225 Samples, 9B)
 
 | Subset | Samples | Metric | PyTorch Offline | SGLang-Omni (`ode=10`) |
 | --- | ---: | --- | ---: | ---: |
@@ -102,7 +111,7 @@ For Hopper/H20 FP8 serving or dedicated-GPU Talker placement, set `quantization:
 | v1.5 `background_speech` | 100 | Stop / Resp | `1.0847 s` / `0.9425 s` | `1.0740 s` / `0.8898 s` |
 | UTMOS (speaking outputs) | 954 vs 958 | Mean / Median ↑ | `4.3130` / `4.3779` | `4.3071` / `4.3791` |
 
-### 1x Real-Time Replay Wall-Clock Latency (`--audio-clock wall`, `ode_steps=10`)
+### 1x Real-Time Replay Wall-Clock Latency (A100-80GB, `--audio-clock wall`, `ode_steps=10`)
 
 | Model | N=1 `first_audio` p50 | N=1 `frame_ms` p50 | N=1 `audio_rtf` p50 | N=1 `c200` | N=2 `frame_ms` p50 | N=2 `c200` | VRAM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -110,13 +119,27 @@ For Hopper/H20 FP8 serving or dedicated-GPU Talker placement, set `quantization:
 | `AmphionLive-1.0-4B` (Prefill CG) | `551 ms` | `45.5 ms` | `0.838` | `100%` | `56.1 ms` | `100%` | `46.2 GiB` |
 | `AmphionLive-1.0-1.7B` (Prefill CG) | `548 ms` | `42.1 ms` | `0.839` | `100%` | `54.5 ms` | `100%` | `39.9 GiB` |
 
-### Full FD-Bench v1.5 Wall-Clock Validation (498 / 498 Samples per Model, `N=2`, `--audio-clock wall`)
+### Full FD-Bench v1.5 Wall-Clock Validation (A100-80GB, 498 / 498 Samples per Model, `N=2`, `--audio-clock wall`)
 
 | Model | OK | `frame_ms` p50 | `first_audio` p50 | `c200` | `user_interruption` Stop / Resp | UTMOS Mean / Median |
 | --- | :---: | ---: | ---: | ---: | ---: | :---: |
 | `AmphionLive-1.0-9B` (Hybrid CG) | 498/498 | `71.4 ms` | `600.3 ms` | `97.4%` | `1.472 s` / `1.548 s` | `4.261` / `4.347` |
 | `AmphionLive-1.0-4B` (Prefill CG) | 498/498 | `68.6 ms` | `590.9 ms` | `98.8%` | `1.167 s` / `1.795 s` | `4.238` / `4.322` |
 | `AmphionLive-1.0-1.7B` (Prefill CG) | 498/498 | `61.9 ms` | `556.4 ms` | `97.8%` | `1.025 s` / `1.441 s` | `4.116` / `4.188` |
+
+### High-Concurrency Sliding-Window Validation (H20-3e 141 GB, SM90, sglang==1.0.0)
+
+Each arm (`no_redrain` vs `redrain`, both with the fused Triton history cut and default windows) ran 2 interleaved fresh-server repeats; cells read `repeat 1 / repeat 2` for `no_redrain -> redrain`, with BF16 KV unless noted.
+
+| Model | `N`, frames, window | Cuts (waves) | Errors / leaks | Peak VRAM | `cut_wave` p50 | `cut_wave` max |
+| --- | --- | ---: | :---: | ---: | ---: | ---: |
+| `AmphionLive-1.0-9B` (Hybrid CG, `99.87%` hits) | 8, 13,500 (18 min), `12288/8192` | 8 (6) | 0 / 0 | `21.89 GiB` | `76.2 / 6,046.6 -> 38.7 / 38.2 ms` (`+17.2 ms` overhead) | `8,822 / 10,098 -> 74.9 / 75.1 ms` |
+| `AmphionLive-1.0-4B` (Dense) | 16, 4,800, `4096/2560` | 16 (3) | 0 / 0 | `18.75 GiB` | `145.2 / 105.6 -> 110.8 / 114.0 ms` (overhead `+54.9 -> +42.0 ms`) | `180.0 / 145.5 -> 148.1 / 149.2 ms` |
+| `AmphionLive-1.0-1.7B` (Dense) | 24, 4,800, `4096/2560` | 24 (2) | 0 / 0 | `16.15 GiB` | `74.3 / 74.4 -> 74.4 / 89.2 ms` | `200.0 / 182.1 -> 226.5 / 229.3 ms` |
+
+- **Hopper SM90 native FP8 KV.** 9B `N=8` (`window=2048/1024`, 2,500 frames, 6 cuts) runs cleanly in `fp8_e4m3` (`cut_wave` max `32.2 ms`, `99.92%` CG hits) and `fp8_e5m2` (`37.8 ms`, `99.88%`) at `18.42 GiB` with `0` errors or leaks.
+- **Quality and boundaries.** On 3,600-frame Full-Duplex-Bench v1.5 speech (`window=2048/1024`, 2 cuts), 9B and 4B keep `100%` pre-cut parity, `100%` post-cut barge-in agreement, and post-cut yield MAE `4.25e-5` (9B) / `1.04e-4` (4B), and 4B recalls the planted `BLUE-FALCON-42` verbatim. Adversarial churn, mid-cut abort, idle-pause, and insert checks (`5/5` on 9B, `48` cuts), `window=off` `ContextExhaustedError`, and startup fail-fast `ValueError` all pass with `0` leaks.
+- **Live 3-stage `/v1/realtime` and tests.** A colocated `AmphionLive-1.0-1.7B` server (`mps: auto`, `window=1024/512`) crosses `4` live Triton cuts across 2 concurrent 1,800-frame Full-Duplex-Bench v1.5 calls (`10/10` checks, continuous 48 kHz audio, `0` tracebacks); post-rebase 9B `N=8` `redrain` reaches `cut_wave` max `56.0 ms` (`nc_p50 16.1 ms`, `99.87%` CG, `0` leaks), and the SM90 CUDA unit tests pass (`435 passed, 0 failed` across `amphionlive/`, `scheduling/`, `minicpm_o/`, `speculative/`, and `serve/realtime`).
 
 ## Testing
 
