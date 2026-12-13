@@ -1,0 +1,384 @@
+# SPDX-License-Identifier: Apache-2.0
+"""NexTick's audio path: streaming log-mel, the cache-aware Nemotron encoder batched over sessions, and the projector."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import torch
+from safetensors.torch import load_file
+from torch import nn
+from torch.nn import functional as F
+
+from sglang_omni.models.nemotron3_5_asr.encoder_state_pool import (
+    EncoderPoolLayout,
+    EncoderStateSlot,
+    NemotronEncoderStatePool,
+    PooledAttentionCache,
+    PooledPaddingCache,
+)
+from sglang_omni.vendor.nemotron3_5_asr.configuration_nemotron_asr_streaming import (
+    NemotronAsrStreamingEncoderConfig,
+)
+from sglang_omni.vendor.nemotron3_5_asr.modeling_nemotron_asr_streaming import (
+    NemotronAsrStreamingEncoder,
+    NemotronAsrStreamingEncoderCausalConv1d,
+    NemotronAsrStreamingEncoderCausalConv2D,
+)
+
+# The exported encoder keeps NeMo's parameter names; the subsampling stack and attention use other names here.
+NEMO_PREFIX_RENAMES = (
+    ("pre_encode.conv.0.", "subsampling.conv_in."),
+    ("pre_encode.conv.2.", "subsampling.layers.0.depthwise_conv."),
+    ("pre_encode.conv.3.", "subsampling.layers.0.pointwise_conv."),
+    ("pre_encode.conv.5.", "subsampling.layers.1.depthwise_conv."),
+    ("pre_encode.conv.6.", "subsampling.layers.1.pointwise_conv."),
+    ("pre_encode.out.", "subsampling.linear."),
+)
+NEMO_LAYER_RENAMES = (
+    (".self_attn.linear_q.", ".self_attn.q_proj."),
+    (".self_attn.linear_k.", ".self_attn.k_proj."),
+    (".self_attn.linear_v.", ".self_attn.v_proj."),
+    (".self_attn.linear_out.", ".self_attn.o_proj."),
+    (".self_attn.linear_pos.", ".self_attn.relative_k_proj."),
+    (".self_attn.pos_bias_u", ".self_attn.bias_u"),
+    (".self_attn.pos_bias_v", ".self_attn.bias_v"),
+    (".conv.batch_norm.", ".conv.norm."),
+)
+# What the encoder port assumes about the NeMo encoder; anything else is a different architecture.
+NEMO_ENCODER_CONTRACT = {
+    "self_attention_model": "rel_pos",
+    "att_context_style": "chunked_limited",
+    "subsampling": "dw_striding",
+    "causal_downsampling": True,
+    "conv_norm_type": "layer_norm",
+    "conv_context_size": "causal",
+    "untie_biases": True,
+    "xscaling": False,
+}
+
+
+def nemo_encoder_config(nemo_encoder: dict[str, object], att_context_size: list[int]) -> NemotronAsrStreamingEncoderConfig:
+    """The encoder config for one fixed attention context, from the NeMo encoder section of audio.json."""
+    mismatches = {name: nemo_encoder[name] for name, value in NEMO_ENCODER_CONTRACT.items() if nemo_encoder[name] != value}
+    if mismatches:
+        raise ValueError(f"Unsupported NeMo encoder settings: {mismatches}")
+    else:
+        pass
+    left_frames, right_frames = att_context_size
+    hidden_size = int(nemo_encoder["d_model"])
+    return NemotronAsrStreamingEncoderConfig(
+        hidden_size=hidden_size,
+        num_hidden_layers=int(nemo_encoder["n_layers"]),
+        num_attention_heads=int(nemo_encoder["n_heads"]),
+        intermediate_size=hidden_size * int(nemo_encoder["ff_expansion_factor"]),
+        attention_bias=bool(nemo_encoder["use_bias"]),
+        convolution_bias=bool(nemo_encoder["use_bias"]),
+        conv_kernel_size=int(nemo_encoder["conv_kernel_size"]),
+        subsampling_factor=int(nemo_encoder["subsampling_factor"]),
+        subsampling_conv_channels=int(nemo_encoder["subsampling_conv_channels"]),
+        num_mel_bins=int(nemo_encoder["feat_in"]),
+        max_position_embeddings=int(nemo_encoder["pos_emb_max_len"]),
+        scale_input=False,
+        dropout=0.0,
+        dropout_positions=0.0,
+        layerdrop=0.0,
+        activation_dropout=0.0,
+        attention_dropout=0.0,
+        sliding_window=left_frames + 1,
+        default_num_lookahead_tokens=right_frames,
+    )
+
+
+def rename_nemo_parameter(name: str) -> str:
+    for nemo_prefix, prefix in NEMO_PREFIX_RENAMES:
+        if name.startswith(nemo_prefix):
+            return prefix + name.removeprefix(nemo_prefix)
+        else:
+            pass
+    for nemo_part, part in NEMO_LAYER_RENAMES:
+        name = name.replace(nemo_part, part)
+    return name
+
+
+@dataclass(frozen=True, kw_only=True)
+class NexTickChunkShape:
+    """Log-mel frames per encoder chunk (the first chunk has no left context) and encoder frames per chunk."""
+
+    first_mel_frames: int
+    mel_frames: int
+    encoder_frames: int
+    # A final partial chunk shorter than this emits nothing: the subsampling needs one full stride stack.
+    first_min_mel_frames: int
+    min_mel_frames: int
+
+
+@dataclass(frozen=True, kw_only=True)
+class NexTickAudioConfig:
+    encoder_config: NemotronAsrStreamingEncoderConfig
+
+
+class NexTickAudioEncoder(nn.Module):
+    """The float32 Nemotron encoder and NexTick's projector into the LLM's embedding space."""
+
+    def __init__(self, audio_dir: Path) -> None:
+        super().__init__()
+        meta = json.loads((audio_dir / "audio.json").read_text())
+        if meta["projector"] != "mlp" or meta["encoder_dtype"] != "float32":
+            raise ValueError(f"Expected an mlp projector over a float32 encoder, got {meta['projector']}, {meta['encoder_dtype']}")
+        else:
+            pass
+        streaming = meta["streaming_cfg"]
+        self.chunk_ms: int = meta["chunk_ms"]
+        self.chunk_shape = NexTickChunkShape(
+            first_mel_frames=streaming["chunk_size"][0],
+            mel_frames=streaming["chunk_size"][1],
+            encoder_frames=streaming["valid_out_len"],
+            first_min_mel_frames=1,
+            min_mel_frames=int(meta["nemo_encoder"]["subsampling_factor"]),
+        )
+        encoder_config = nemo_encoder_config(meta["nemo_encoder"], meta["att_context_size"])
+        encoder_config._attn_implementation = "sdpa"
+        # The encoder state pool reads its layout from config.encoder_config, the shape a full ASR model has.
+        self.config = NexTickAudioConfig(encoder_config=encoder_config)
+        self.encoder = NemotronAsrStreamingEncoder(encoder_config)
+        nemo_state = load_file(audio_dir / "nemo_encoder.safetensors")
+        self.encoder.load_state_dict({rename_nemo_parameter(name): tensor for name, tensor in nemo_state.items()}, strict=True)
+        hidden_size = encoder_config.hidden_size
+        projector_state = load_file(audio_dir / "projector.safetensors")
+        output_size = projector_state["3.weight"].shape[0]
+        self.projector = nn.Sequential(
+            nn.LayerNorm(hidden_size),
+            nn.Linear(hidden_size, output_size),
+            nn.GELU(),
+            nn.Linear(output_size, output_size),
+        )
+        self.projector.load_state_dict(projector_state, strict=True)
+        self.projector.to(projector_state["3.weight"].dtype)
+        frontend_state = load_file(audio_dir / "frontend.safetensors")
+        self.register_buffer("mel_filterbank", frontend_state["filterbank"], persistent=False)
+        self.register_buffer("stft_window", frontend_state["window"], persistent=False)
+        frontend = meta["frontend"]
+        self.preemphasis: float = frontend["preemph"]
+        self.fft_size: int = frontend["n_fft"]
+        self.hop_samples: int = frontend["hop_length"]
+        self.window_samples: int = frontend["win_length"]
+        self.log_zero_guard: float = frontend["log_zero_guard_value"]
+        self.lookahead_frames: int = meta["att_context_size"][1]
+        self.eval()
+
+    def project(self, encoder_frames: torch.Tensor) -> torch.Tensor:
+        return self.projector(encoder_frames.to(self.projector[0].weight.dtype))
+
+
+class NexTickPaddingCache(PooledPaddingCache):
+    """The pooled convolution cache, plus the zero right padding the subsampling gets on a stream's final partial chunk."""
+
+    def __init__(self, *, pool: NemotronEncoderStatePool, slot_ids: torch.Tensor, is_first_chunk: bool, is_last_chunk: bool) -> None:
+        super().__init__(pool=pool, slot_ids=slot_ids, is_first_chunk=is_first_chunk)
+        self.is_last_chunk = is_last_chunk
+
+    def update(
+        self,
+        hidden_states: torch.Tensor,
+        cache_key: str,
+        convolution_module: NemotronAsrStreamingEncoderCausalConv1d | NemotronAsrStreamingEncoderCausalConv2D,
+    ) -> torch.Tensor:
+        padded_hidden_states = super().update(hidden_states, cache_key, convolution_module)
+        if self.is_last_chunk and isinstance(convolution_module, NemotronAsrStreamingEncoderCausalConv2D):
+            return F.pad(padded_hidden_states, (0, 0, 0, convolution_module.time_pad[1]))
+        else:
+            return padded_hidden_states
+
+
+@torch.inference_mode()
+def encode_chunks(
+    audio_encoder: NexTickAudioEncoder,
+    mel_chunks: torch.Tensor,
+    slot_ids: torch.Tensor,
+    pool: NemotronEncoderStatePool,
+    *,
+    is_first_chunk: bool,
+    is_last_chunk: bool,
+) -> torch.Tensor:
+    """Float32 encoder frames [sessions, frames, hidden] of equal-shaped log-mel chunks [sessions, mel frames, mel bins]."""
+    encoder = audio_encoder.encoder
+    padding_cache = NexTickPaddingCache(pool=pool, slot_ids=slot_ids, is_first_chunk=is_first_chunk, is_last_chunk=is_last_chunk)
+    hidden_states = encoder.subsampling(mel_chunks, attention_mask=None, padding_cache=padding_cache)
+    attention_cache = PooledAttentionCache(pool=pool, slot_ids=slot_ids)
+    chunk_frames = hidden_states.shape[1]
+    attention_mask = attention_cache.create_mask(chunk_frames, audio_encoder.lookahead_frames)
+    position_embeddings = encoder.encode_positions(hidden_states, cached_frames=attention_mask.shape[-1] - chunk_frames)
+    all_masked_rows = torch.all(~attention_mask, dim=-1)
+    for encoder_layer in encoder.layers:
+        hidden_states = encoder_layer(
+            hidden_states,
+            attention_mask=attention_mask,
+            all_masked_rows=all_masked_rows,
+            position_embeddings=position_embeddings,
+            past_key_values=attention_cache,
+            padding_cache=padding_cache,
+            use_cache=True,
+            use_linear_pointwise=True,
+        )
+    pool.seen_frames.index_add_(0, slot_ids, torch.full_like(slot_ids, chunk_frames))
+    return hidden_states
+
+
+@dataclass(kw_only=True)
+class NexTickAudioStream:
+    """One session's audio: pre-emphasized samples not yet in a log-mel frame, log-mel frames not yet encoded, its encoder slot."""
+
+    slot: EncoderStateSlot
+    # Pre-emphasized, reflection-padded samples from padded index sample_offset on; padded index = sample index + fft_size / 2.
+    padded_samples: torch.Tensor
+    sample_offset: int = 0
+    received_samples: int = 0
+    previous_sample: torch.Tensor | None = None
+    emitted_mel_frames: int = 0
+    # Log-mel frames [frames, mel bins] waiting for a full encoder chunk.
+    pending_mel_frames: torch.Tensor
+    encoded_chunks: int = 0
+    is_finished: bool = False
+    is_closed: bool = False
+    encoder_frames: list[torch.Tensor] = field(default_factory=list)
+
+
+class NexTickAudioFrontend:
+    """Streams sessions' audio into projected frames, batching every session whose next encoder chunk has the same shape."""
+
+    def __init__(self, audio_encoder: NexTickAudioEncoder, capacity_sessions: int) -> None:
+        self.audio_encoder = audio_encoder
+        self.pool = NemotronEncoderStatePool(EncoderPoolLayout.from_model(audio_encoder), capacity_sessions)
+        self.device = audio_encoder.mel_filterbank.device
+
+    def open(self) -> NexTickAudioStream:
+        mel_bins = self.audio_encoder.mel_filterbank.shape[-2]
+        return NexTickAudioStream(
+            slot=self.pool.acquire(),
+            padded_samples=torch.empty(0, device=self.device),
+            pending_mel_frames=torch.empty(0, mel_bins, device=self.device),
+        )
+
+    def close(self, stream: NexTickAudioStream) -> None:
+        stream.slot.release()
+        stream.is_closed = True
+
+    def mel_frames(self, stream: NexTickAudioStream, available_samples: int) -> torch.Tensor:
+        """Every log-mel frame [frames, mel bins] whose window lies within the first available_samples padded samples."""
+        audio_encoder = self.audio_encoder
+        ready_frames = (available_samples - audio_encoder.fft_size) // audio_encoder.hop_samples + 1 - stream.emitted_mel_frames
+        if ready_frames <= 0:
+            return stream.pending_mel_frames.new_empty(0, stream.pending_mel_frames.shape[1])
+        else:
+            pass
+        offset = stream.emitted_mel_frames * audio_encoder.hop_samples - stream.sample_offset
+        samples = stream.padded_samples[offset : offset + (ready_frames - 1) * audio_encoder.hop_samples + audio_encoder.fft_size]
+        spectrum = torch.stft(
+            samples[None],
+            n_fft=audio_encoder.fft_size,
+            hop_length=audio_encoder.hop_samples,
+            win_length=audio_encoder.window_samples,
+            center=False,
+            window=audio_encoder.stft_window,
+            return_complex=True,
+        )
+        magnitude = torch.sqrt(torch.view_as_real(spectrum).pow(2).sum(-1))
+        mel = torch.matmul(audio_encoder.mel_filterbank, magnitude.pow(2))
+        frames = torch.log(mel + audio_encoder.log_zero_guard)[0].T
+        stream.emitted_mel_frames += ready_frames
+        keep_from = stream.emitted_mel_frames * audio_encoder.hop_samples
+        stream.padded_samples = stream.padded_samples[keep_from - stream.sample_offset :]
+        stream.sample_offset = keep_from
+        return frames
+
+    def push(self, stream: NexTickAudioStream, samples: torch.Tensor) -> None:
+        """Adds mono float samples; the log-mel frames they complete wait for encode."""
+        if stream.is_finished or samples.ndim != 1 or not len(samples):
+            raise ValueError("push expects nonempty 1-D samples before finish")
+        else:
+            pass
+        samples = samples.to(self.device, torch.float32)
+        preemphasis = self.audio_encoder.preemphasis
+        if stream.previous_sample is None:
+            emphasized = torch.cat((samples[:1], samples[1:] - preemphasis * samples[:-1]))
+        else:
+            emphasized = samples - preemphasis * torch.cat((stream.previous_sample, samples[:-1]))
+        stream.previous_sample = samples[-1:]
+        half_window = self.audio_encoder.fft_size // 2
+        received_before = stream.received_samples
+        stream.received_samples += len(samples)
+        stream.padded_samples = torch.cat((stream.padded_samples, emphasized))
+        if received_before > half_window:
+            pass
+        elif stream.received_samples <= half_window:
+            # The left reflection needs samples 1..fft_size / 2; hold everything until they have arrived.
+            return
+        else:
+            left_reflection = stream.padded_samples[1 : half_window + 1].flip(0)
+            stream.padded_samples = torch.cat((left_reflection, stream.padded_samples))
+        frames = self.mel_frames(stream, stream.received_samples + half_window)
+        stream.pending_mel_frames = torch.cat((stream.pending_mel_frames, frames))
+
+    def finish(self, stream: NexTickAudioStream) -> None:
+        """Ends the audio: the right reflection completes the last log-mel frames, and the next encode flushes the partial chunk."""
+        half_window = self.audio_encoder.fft_size // 2
+        if stream.is_finished or stream.received_samples <= half_window:
+            raise ValueError("finish needs more than fft_size / 2 samples and is called once")
+        else:
+            pass
+        right_reflection = stream.padded_samples[-half_window - 1 : -1].flip(0)
+        stream.padded_samples = torch.cat((stream.padded_samples, right_reflection))
+        frames = self.mel_frames(stream, stream.received_samples + 2 * half_window)
+        stream.pending_mel_frames = torch.cat((stream.pending_mel_frames, frames))
+        stream.is_finished = True
+
+    def next_chunk_mel_frames(self, stream: NexTickAudioStream) -> int:
+        """Log-mel frames the stream's next encoder chunk takes, or 0 when it has no chunk ready."""
+        shape = self.audio_encoder.chunk_shape
+        is_first_chunk = stream.encoded_chunks == 0
+        chunk_mel_frames = shape.first_mel_frames if is_first_chunk else shape.mel_frames
+        pending_mel_frames = stream.pending_mel_frames.shape[0]
+        if pending_mel_frames >= chunk_mel_frames:
+            return chunk_mel_frames
+        elif stream.is_finished and pending_mel_frames >= (shape.first_min_mel_frames if is_first_chunk else shape.min_mel_frames):
+            return pending_mel_frames
+        else:
+            return 0
+
+    def encode(self, streams: list[NexTickAudioStream]) -> list[torch.Tensor]:
+        """Encodes every ready chunk of the streams, batching equal shapes; returns each stream's new projected frames."""
+        new_frames: list[list[torch.Tensor]] = [[] for _ in streams]
+        while True:
+            groups: dict[tuple[bool, bool, int], list[int]] = {}
+            for index, stream in enumerate(streams):
+                chunk_mel_frames = self.next_chunk_mel_frames(stream)
+                if chunk_mel_frames:
+                    is_last_chunk = stream.is_finished and stream.pending_mel_frames.shape[0] < self.audio_encoder.chunk_shape.mel_frames
+                    groups.setdefault((stream.encoded_chunks == 0, is_last_chunk, chunk_mel_frames), []).append(index)
+                else:
+                    pass
+            if not groups:
+                break
+            else:
+                pass
+            for (is_first_chunk, is_last_chunk, chunk_mel_frames), indices in groups.items():
+                mel_chunks = torch.stack([streams[index].pending_mel_frames[:chunk_mel_frames] for index in indices])
+                slot_ids = torch.tensor([streams[index].slot.slot_id for index in indices], device=self.device)
+                encoder_frames = encode_chunks(
+                    self.audio_encoder, mel_chunks, slot_ids, self.pool, is_first_chunk=is_first_chunk, is_last_chunk=is_last_chunk
+                )
+                for row, index in enumerate(indices):
+                    stream = streams[index]
+                    stream.pending_mel_frames = stream.pending_mel_frames[chunk_mel_frames:]
+                    stream.encoded_chunks += 1
+                    stream.slot.seen_frames += encoder_frames.shape[1]
+                    stream.encoder_frames.append(encoder_frames[row])
+                    new_frames[index].append(encoder_frames[row])
+        hidden_size = self.audio_encoder.encoder.config.hidden_size
+        return [
+            self.audio_encoder.project(torch.cat(frames) if frames else torch.empty(0, hidden_size, device=self.device))
+            for frames in new_frames
+        ]
