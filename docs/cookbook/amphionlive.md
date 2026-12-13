@@ -99,15 +99,16 @@ Pipeline settings can be set in YAML or overridden on the `sgl-omni serve` comma
 | `output_sample_rate_hz` | `48000` | Talker output sample rate (`48000` for `native_dots`, `24000` for `flash_tts`). |
 | `enable_cuda_graph` | `true` | Enables 1-token hybrid decode CUDA graphs on 9B, dense prefill CUDA graphs on 4B/1.7B, and compiled DiT CUDA graphs in the Talker. |
 | `stages.<stage>.gpu` | `0` | Per-stage GPU placement; set `stages.talker.gpu: 1` to split Talker onto a dedicated GPU. |
-| `window.sliding_window_mode` | `basic` | `basic` compacts Thinker history in place so full-duplex calls run unbounded; `off` keeps the full history until the context limit, then returns a `context_exhausted` error. |
-| `window.window_high_tokens` | `12288` (9B), `4096` (4B/1.7B) | History length above which the oldest frame units are cut. |
-| `window.window_low_tokens` | `8192` (9B), `2560` (4B/1.7B) | History length a cut leaves behind. |
+| `window.sliding_window_mode` | `basic` | `basic` removes older frame units to make room for new input. `off` keeps the full history until the context limit. |
+| `window.window_high_tokens` | `12288` (9B), `4096` (4B/1.7B) | The Thinker cuts history if adding the next frame would exceed this limit. |
+| `window.window_low_tokens` | `8192` (9B), `2560` (4B/1.7B) | Target after a cut. Keeping the system prompt and newest completed unit whole can leave more tokens. |
 
 ## Known limitations
 
 - **Realtime-only endpoint.** `sgl-omni serve --enable-realtime` exposes `/v1/realtime` only; `/v1/chat/completions` and `/v1/audio/speech` are not supported, and `/ws/amphionlive` requires manual app wiring via `mount_amphion_ws` or `create_amphion_ws_app`.
 - **Exported bundle layout.** The pipeline expects a verified export bundle containing `amphionlive.json` and `duplex_heads.safetensors` produced by `scripts/export_amphionlive.py`.
-- **Session length and KV budget.** Sliding-window history compaction (`window.sliding_window_mode: basic`) is on by default, so calls run unbounded at full `max_sessions` occupancy (12,288 / 8,192 tokens on 9B; 4,096 / 2,560 tokens on 4B/1.7B); startup refuses a Thinker KV pool too small to hold every session at its window ceiling and names the fix. On 9B Hybrid, if a running unit is aborted after a cut and drops its retained KV, the next unit returns `context_exhausted` because recurrent Gated DeltaNet state cannot be replayed from dropped history alone. Set `window.sliding_window_mode: off` to keep full history within a `max(16384, max_sessions * 4096)` KV budget; a call that outgrows the context then receives a structured `context_exhausted` error. On Hopper and Blackwell (SM90+) GPUs, `--thinker.engine.kv_cache_dtype fp8_e4m3` or `fp8_e5m2` halves Thinker KV memory; on A100 (SM80), keep BF16 KV.
+- **Session length and KV budget.** Startup checks that the Thinker KV pool can hold `max_sessions` at their window ceilings with room for reply bursts. A unit that cannot fit even after dropping all eligible history raises `ContextExhaustedError` (`context_exhausted`). On 9B Hybrid, a session that loses its KV after an abort cannot rebuild recurrent state if history has been cut or the next unit requires a cut. Start a new session in either case. With `window.sliding_window_mode: off`, calls keep full history within the context limit and share a default KV budget of `max(16384, max_sessions * 4096)` tokens.
+- **KV precision.** On Hopper and Blackwell (SM90+) GPUs, `--thinker.engine.kv_cache_dtype fp8_e4m3` or `fp8_e5m2` halves the memory needed for Thinker KV values. Keep BF16 KV on A100 (SM80).
 - **Vocoder tail.** At the end of a reply, the Talker releases the vocoder slot without flushing its tail to match the frame alignment of the AmphionLive reference decoder.
 - **CUDA backend.** The SGLang-backed Thinker CUDA graphs and compiled Dots.TTS Talker target Linux with NVIDIA CUDA GPUs.
 

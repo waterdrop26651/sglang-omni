@@ -5157,10 +5157,16 @@ class OmniScheduler(Generic[RequestDataT]):
         while self.running:
             self.increment_scheduler_iterations()
             self.process_admin_requests()
-            recv_reqs = self.recv_requests()
-            recv_reqs.extend(self.take_deferred_request_payloads())
-            self.process_input_and_cut_wave_requests(recv_reqs)
-            if self.pause_state.paused:
+            received_requests = self.recv_requests()
+            if not self.running:
+                break
+            else:
+                pass
+            received_requests.extend(self.take_deferred_request_payloads())
+            self.process_input_and_cut_wave_requests(received_requests)
+            if not self.running:
+                break
+            elif self.pause_state.paused:
                 self.process_admin_requests()
                 time.sleep(0.001)
                 continue
@@ -5195,26 +5201,31 @@ class OmniScheduler(Generic[RequestDataT]):
         return bool(batch)
 
     def process_input_and_cut_wave_requests(
-        self, recv_reqs: list[StagePayload]
+        self, received_requests: list[StagePayload]
     ) -> None:
-        """Admit received requests; after a history cut, admit the units that arrived while it ran too."""
-        history_cuts_before = (
-            0 if self.session_bridge is None else self.session_bridge.history_cut_count
-        )
-        self.process_input_requests(recv_reqs)
-        # note (wangzihao): A cut moves KV on this thread for milliseconds, past the coalesce wait, so the wave's later units would land in a second prefill; the re-drain stays on one TP rank and off while paused until every rank is shown to drain the same follow-up.
+        """Drain once more after a cut so arrivals can join the same prefill."""
+        bridge = self.session_bridge
+        if bridge is not None:
+            bridge.has_cut_since_last_drain = False
+        else:
+            pass
+        self.process_input_requests(received_requests)
+        # note (wangzihao): A second receive on multiple ranks would require a coordinated broadcast.
         if (
-            self.session_bridge is not None
-            and self.session_bridge.history_cut_count > history_cuts_before
-            and self.tp_size == 1
-            and not self.pause_state.paused
+            bridge is None
+            or not bridge.has_cut_since_last_drain
+            or self.tp_size != 1
+            or self.pause_state.paused
         ):
-            follow_up_reqs = self.recv_requests()
-            follow_up_reqs.extend(self.take_deferred_request_payloads())
-            if follow_up_reqs:
-                self.process_input_requests(follow_up_reqs)
-            else:
-                pass
+            return
+        else:
+            follow_up_requests = self.recv_requests()
+        if not self.running:
+            return
+        else:
+            follow_up_requests.extend(self.take_deferred_request_payloads())
+        if follow_up_requests:
+            self.process_input_requests(follow_up_requests)
         else:
             pass
 

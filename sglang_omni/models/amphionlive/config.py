@@ -3,17 +3,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import ClassVar, Literal
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    JsonValue,
-    field_validator,
-    model_validator,
-)
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from sglang_omni.admission import REQUEST_TO_TOKEN_SLOTS_RESERVED_FOR_RETAINED_KV
 from sglang_omni.config.schema import (
@@ -109,7 +101,7 @@ class AmphionLiveContextWindowConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    sliding_window_mode: Literal["off", "basic"] = "basic"
+    sliding_window_mode: Literal["basic", "off"] = "basic"
     window_high_tokens: int = Field(default=WINDOW_HIGH_TOKENS_9B, ge=256)
     window_low_tokens: int = Field(default=WINDOW_LOW_TOKENS_9B, ge=128)
 
@@ -127,27 +119,11 @@ class AmphionLiveContextWindowConfig(BaseModel):
             return self
 
 
-def default_context_window(is_hybrid_backbone: bool) -> AmphionLiveContextWindowConfig:
-    """The window each backbone is sized for: the 9B hybrid one, or the narrower dense one."""
-    if is_hybrid_backbone:
-        return AmphionLiveContextWindowConfig()
-    else:
-        return AmphionLiveContextWindowConfig(
-            window_high_tokens=WINDOW_HIGH_TOKENS_DENSE,
-            window_low_tokens=WINDOW_LOW_TOKENS_DENSE,
-        )
+class AmphionLiveDenseContextWindowConfig(AmphionLiveContextWindowConfig):
+    """The dense 4B and 1.7B variants share a smaller KV budget."""
 
-
-def fill_dense_window_watermarks(raw_window: object) -> object:
-    """Fill the watermarks a partial window mapping omits with the dense defaults, not the 9B ones."""
-    if isinstance(raw_window, Mapping):
-        return {
-            "window_high_tokens": WINDOW_HIGH_TOKENS_DENSE,
-            "window_low_tokens": WINDOW_LOW_TOKENS_DENSE,
-            **raw_window,
-        }
-    else:
-        return raw_window
+    window_high_tokens: int = Field(default=WINDOW_HIGH_TOKENS_DENSE, ge=256)
+    window_low_tokens: int = Field(default=WINDOW_LOW_TOKENS_DENSE, ge=128)
 
 
 def build_amphionlive_stages(
@@ -318,30 +294,20 @@ class AmphionLive4BPipelineConfig(AmphionLivePipelineConfig):
     """Edge-tier AmphionLive-1.0 4B Qwen3 full-duplex configuration."""
 
     max_sessions: int = Field(default=DEFAULT_MAX_SESSIONS_4B, ge=1)
-    window: AmphionLiveContextWindowConfig = Field(
-        default_factory=lambda: default_context_window(is_hybrid_backbone=False)
+    window: AmphionLiveDenseContextWindowConfig = Field(
+        default_factory=AmphionLiveDenseContextWindowConfig
     )
     stages: list[StageConfig] = Field(default_factory=amphionlive_4b_stages_factory)
-
-    @field_validator("window", mode="before")
-    @classmethod
-    def fill_window_watermarks(cls, raw_window: object) -> object:
-        return fill_dense_window_watermarks(raw_window)
 
 
 class AmphionLive17BPipelineConfig(AmphionLivePipelineConfig):
     """Lightweight AmphionLive-1.0 1.7B Qwen3 full-duplex configuration."""
 
     max_sessions: int = Field(default=DEFAULT_MAX_SESSIONS_1_7B, ge=1)
-    window: AmphionLiveContextWindowConfig = Field(
-        default_factory=lambda: default_context_window(is_hybrid_backbone=False)
+    window: AmphionLiveDenseContextWindowConfig = Field(
+        default_factory=AmphionLiveDenseContextWindowConfig
     )
     stages: list[StageConfig] = Field(default_factory=amphionlive_1_7b_stages_factory)
-
-    @field_validator("window", mode="before")
-    @classmethod
-    def fill_window_watermarks(cls, raw_window: object) -> object:
-        return fill_dense_window_watermarks(raw_window)
 
 
 class AmphionLiveFlashTTSPipelineConfig(AmphionLivePipelineConfig):
@@ -365,6 +331,7 @@ __all__ = [
     "AmphionLive4BPipelineConfig",
     "AmphionLive9BPipelineConfig",
     "AmphionLiveContextWindowConfig",
+    "AmphionLiveDenseContextWindowConfig",
     "AmphionLiveDecodeConfig",
     "AmphionLiveFlashTTSPipelineConfig",
     "AmphionLivePipelineConfig",
@@ -373,5 +340,4 @@ __all__ = [
     "TALKER_STAGE",
     "THINKER_STAGE",
     "Variants",
-    "default_context_window",
 ]
