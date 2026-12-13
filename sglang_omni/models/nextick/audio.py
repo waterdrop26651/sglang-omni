@@ -394,6 +394,7 @@ class NexTickAudioFrontend:
         else:
             return 0
 
+    @torch.inference_mode()
     def encode(self, streams: list[NexTickAudioStream]) -> list[torch.Tensor]:
         """Encodes every ready chunk of the streams, batching equal shapes; returns each stream's new projected frames."""
         new_frames: list[list[torch.Tensor]] = [[] for _ in streams]
