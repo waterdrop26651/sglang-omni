@@ -60,6 +60,7 @@ class NexTickPipelineConfig(PipelineConfig):
     task: str = "aqa"
     encoder_gather_window_ms: float = Field(default=25.0, ge=0.0)
     fixed_window_ms: float | None = Field(default=None, gt=0.0)
+    delay_budget_ms: float | None = Field(default=None, ge=0.0)
     entry_stage: str = "perception"
     stages: list[StageConfig] = Field(default_factory=stages)
     placement: PlacementConfig = Field(
@@ -86,6 +87,11 @@ class NexTickPipelineConfig(PipelineConfig):
                     None
                     if self.fixed_window_ms is None
                     else self.fixed_window_ms / 1000.0
+                ),
+                "delay_budget_seconds": (
+                    None
+                    if self.delay_budget_ms is None
+                    else self.delay_budget_ms / 1000.0
                 ),
                 "server_args_overrides": {
                     "max_running_requests": self.max_sessions

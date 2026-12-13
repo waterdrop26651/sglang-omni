@@ -10,6 +10,42 @@ import torch
 
 # Decision windows end on the encoder's 160 ms chunk grid.
 GRID_SECONDS = 0.16
+EVENT_ARRIVAL_TOLERANCE = 1e-9
+
+
+@dataclass(frozen=True, kw_only=True)
+class TimedTextInput:
+    at_seconds: float
+    text: str
+    kind_order: int = 0
+    position: int = 0
+    after_call_seconds: float | None = None
+
+
+def is_input_deliverable(item: TimedTextInput, window_start_seconds: float) -> bool:
+    """A tool response can enter only a window that starts after its call."""
+    return (
+        item.after_call_seconds is None
+        or item.after_call_seconds + EVENT_ARRIVAL_TOLERANCE < window_start_seconds
+    )
+
+
+def deliver_timed_inputs(
+    pending: Sequence[TimedTextInput], start_seconds: float, end_seconds: float
+) -> tuple[list[str], list[TimedTextInput]]:
+    """Deliver eligible text in prompt order and leave boundary arrivals for the next window."""
+    ready: list[TimedTextInput] = []
+    remaining: list[TimedTextInput] = []
+    for item in pending:
+        if (
+            item.at_seconds + EVENT_ARRIVAL_TOLERANCE < end_seconds
+            and is_input_deliverable(item, start_seconds)
+        ):
+            ready.append(item)
+        else:
+            remaining.append(item)
+    ready.sort(key=lambda item: (item.kind_order, item.position))
+    return [item.text for item in ready], remaining
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -55,11 +91,17 @@ class SpeechOnsetRule:
     speech_frames: int
 
 
-def speech_frame_flags(samples: torch.Tensor, rule: SpeechOnsetRule, sample_rate: int) -> list[bool]:
+def speech_frame_flags(
+    samples: torch.Tensor, rule: SpeechOnsetRule, sample_rate: int
+) -> list[bool]:
     """Per whole frame of mono float samples, whether its RMS exceeds the rule's level."""
     frame_samples = round(sample_rate * rule.frame_seconds)
     frame_count = samples.shape[0] // frame_samples
-    frames = samples[: frame_count * frame_samples].reshape(frame_count, frame_samples).double()
+    frames = (
+        samples[: frame_count * frame_samples]
+        .reshape(frame_count, frame_samples)
+        .double()
+    )
     rms = frames.pow(2).mean(1).sqrt().clamp_min(1e-10)
     return (20 * torch.log10(rms) > rule.speech_dbfs).tolist()
 

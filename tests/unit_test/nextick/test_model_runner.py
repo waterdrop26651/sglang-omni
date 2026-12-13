@@ -24,14 +24,18 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.session.streaming_session import SessionSlot
 from sglang.test.tree_slots import tree_slots_of
+from transformers import PreTrainedTokenizerBase
 
 from sglang_omni.models.nextick.bundle import NexTickBundle, NexTickTokenIds
+from sglang_omni.models.nextick.config import NexTickPipelineConfig
 from sglang_omni.models.nextick.decision import (
     DecodingRule,
     SpeechOnsetRule,
+    TimedTextInput,
     WindowRule,
 )
 from sglang_omni.models.nextick.model_runner import NexTickThinkerModelRunner
+from sglang_omni.models.nextick.realtime import make_adapter
 from sglang_omni.models.nextick.session_adapter import (
     NexTickDecisionRequestData,
     NexTickSessionState,
@@ -40,7 +44,7 @@ from sglang_omni.models.nextick.session_adapter import (
 from sglang_omni.models.nextick.thinker_stage import NexTickThinkerScheduler
 from sglang_omni.platforms import current_platform
 from sglang_omni.proto.request import OmniRequest, StagePayload
-from sglang_omni.proto.session import SessionIdentity, TimedChunk
+from sglang_omni.proto.session import SessionIdentity, SessionLimits, TimedChunk
 from sglang_omni.scheduling.message import OutgoingMessage
 from sglang_omni.scheduling.sglang_backend.ar_session import ARSessionBridge
 from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
@@ -221,6 +225,193 @@ def test_teacher_forcing_records_the_rule_pick() -> None:
     assert runner.choose_token(data, 0.9, EOS_LOGIT, 7, WINDOW_LOGITS) == 5
     assert runner.choose_token(data, 0.1, EOS_LOGIT, 8, WINDOW_LOGITS) == CHUNK_EOS
     assert [step.model_token_id for step in data.steps] == [CHUNK_EOS, 8]
+
+
+def stream_unit(
+    adapter: NexTickThinkerAdapter,
+    identity: SessionIdentity,
+    sequence: int,
+) -> NexTickDecisionRequestData | None:
+    chunk = TimedChunk("audio", sequence * 160, 160, sequence, b"", format="pcm16")
+    payload = StagePayload(
+        request_id=f"{identity.id}-{sequence}",
+        request=OmniRequest(None),
+        data={
+            "frames": torch.full((2, 8), float(sequence)),
+            "unit_end_seconds": (sequence + 1) * 0.16,
+            "speech_flags": [False, False],
+            "is_last": False,
+        },
+    )
+    if adapter.prepare_unit(identity, chunk, payload).bypass_generation:
+        return None
+    else:
+        with get_context().override_server_args(page_size=1):
+            return adapter.build(identity, chunk, payload)
+
+
+@pytest.mark.parametrize("template_result", [[3, 4], {"input_ids": [3, 4]}])
+def test_realtime_instructions_and_prompt_ids_are_session_local(
+    template_result: list[int] | dict[str, list[int]],
+) -> None:
+    realtime = make_adapter(Mock(), SessionLimits())
+    request = realtime.request_builder({"instructions": "Answer briefly."})
+    assert request.inputs == {"instructions": "Answer briefly."}
+    assert realtime.request_builder({"instructions": ""}).inputs is None
+    tokenizer = Mock(spec=PreTrainedTokenizerBase)
+    tokenizer.apply_chat_template.return_value = template_result
+    adapter = NexTickThinkerAdapter(
+        make_runner().bundle, vocab_size=120, prompt_ids=[1, 2], tokenizer=tokenizer
+    )
+    instructed = SessionIdentity("instructions")
+    explicit = SessionIdentity("explicit")
+    empty = SessionIdentity("empty")
+    default = SessionIdentity("default")
+    adapter.open(instructed, request)
+    adapter.open(
+        explicit, OmniRequest({"prompt_ids": (5, 6), "instructions": "Ignored"})
+    )
+    adapter.open(empty, OmniRequest({"prompt_ids": []}))
+    adapter.open(default, realtime.request_builder({}))
+    tokenizer.apply_chat_template.assert_called_once_with(
+        [{"role": "system", "content": "Answer briefly."}],
+        tokenize=True,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    for identity, prompt in (
+        (explicit, [5, 6]),
+        (empty, []),
+        (default, [1, 2]),
+        (instructed, [3, 4]),
+    ):
+        first = stream_unit(adapter, identity, 0)
+        second = stream_unit(adapter, identity, 1)
+        assert first is not None and second is not None
+        assert first.input_ids.tolist() == [*prompt, 104, 104]
+        assert second.input_ids.tolist() == [104, 104]
+        adapter.close(identity)
+
+
+def test_open_rejects_invalid_inputs_before_storing_state() -> None:
+    adapter = NexTickThinkerAdapter(make_runner().bundle, vocab_size=120)
+    identity = SessionIdentity("invalid")
+    for invalid in ("12", [1, "2"], [True]):
+        with pytest.raises(ValueError, match="prompt_ids"):
+            adapter.open(identity, OmniRequest({"prompt_ids": invalid}))
+    with pytest.raises(ValueError, match="tokenizer"):
+        adapter.open(identity, OmniRequest({"instructions": "Hello"}))
+    with pytest.raises(ValueError, match="mapping"):
+        adapter.open(identity, OmniRequest({"timed_inputs": ["missing time"]}))
+    assert identity not in adapter.states
+
+
+@pytest.mark.parametrize("tool_arrival_seconds", [0.2, 0.48])
+def test_timed_text_wakes_at_the_next_grid_boundary_and_follows_audio(
+    tool_arrival_seconds: float,
+) -> None:
+    runner = make_runner()
+    tokenizer = Mock(spec=PreTrainedTokenizerBase)
+    tokenizer.encode.side_effect = [[21, 22], [23]]
+    tokenizer.decode.return_value = ""
+    adapter = NexTickThinkerAdapter(
+        runner.bundle, vocab_size=120, prompt_ids=[1, 2], tokenizer=tokenizer
+    )
+    identity = SessionIdentity("timed")
+    adapter.open(
+        identity,
+        OmniRequest(
+            {
+                "timed_inputs": [
+                    {"at": 0.34, "text": "second", "kind_order": 1, "position": 5},
+                    {"at": 0.4, "text": "first"},
+                    {"at": tool_arrival_seconds, "text": "tool", "after_call_at": 0.16},
+                ]
+            }
+        ),
+    )
+    state = adapter.states[identity]
+    assert state.pending_inputs == [
+        TimedTextInput(at_seconds=0.34, text="second", kind_order=1, position=5),
+        TimedTextInput(at_seconds=0.4, text="first", position=1),
+        TimedTextInput(
+            at_seconds=tool_arrival_seconds,
+            text="tool",
+            position=2,
+            after_call_seconds=0.16,
+        ),
+    ]
+    first = stream_unit(adapter, identity, 0)
+    assert first is not None
+    window_logits = [0.0, 0.0, 0.0, 20.0, 0.0, 0.0]
+    runner.choose_token(first, 0.99, EOS_LOGIT, 7, window_logits)
+    assert adapter.close_decision(first)["window_seconds"] == 1.28
+    # The call is on this window's left boundary, so its response cannot wake the window at 0.32 s.
+    assert stream_unit(adapter, identity, 1) is None
+    early = stream_unit(adapter, identity, 2)
+    assert early is not None
+    assert state.window_start_seconds == pytest.approx(0.48)
+    (span,) = early.unit_embedding_spans
+    assert (span.start, span.end) == (0, 4)
+    assert early.input_ids.tolist() == [104, 104, 104, 104, 21, 22]
+    tokenizer.encode.assert_called_once_with("first\nsecond", add_special_tokens=False)
+    runner.choose_token(early, 0.99, EOS_LOGIT, 7, window_logits)
+    assert adapter.close_decision(early)["window_seconds"] == 1.28
+    # A response available at or before the new start shortens the next window to the floor.
+    following = stream_unit(adapter, identity, 3)
+    assert following is not None
+    assert following.input_ids.tolist() == [104, 104, 23]
+    tokenizer.encode.assert_called_with("tool", add_special_tokens=False)
+    assert state.pending_inputs == []
+    adapter.close(identity)
+
+
+def test_timed_input_waits_until_fixed_window_ends() -> None:
+    tokenizer = Mock(spec=PreTrainedTokenizerBase)
+    tokenizer.encode.return_value = [31]
+    adapter = NexTickThinkerAdapter(
+        make_runner().bundle,
+        vocab_size=120,
+        tokenizer=tokenizer,
+        fixed_window_seconds=0.64,
+    )
+    identity = SessionIdentity("fixed")
+    adapter.open(
+        identity,
+        OmniRequest(
+            {"prompt_ids": [11], "timed_inputs": [{"at": 0.1, "text": "result"}]}
+        ),
+    )
+    for sequence in range(3):
+        assert stream_unit(adapter, identity, sequence) is None
+    decision = stream_unit(adapter, identity, 3)
+    assert decision is not None
+    assert decision.input_ids.tolist() == [11, *([104] * 8), 31]
+    tokenizer.encode.assert_called_once_with("result", add_special_tokens=False)
+    adapter.close(identity)
+
+
+@pytest.mark.parametrize(
+    ("budget_milliseconds", "expected_seconds"),
+    [(None, 0.32), (0.0, 0.16), (250.0, 0.64)],
+)
+def test_delay_budget_controls_the_next_window(
+    budget_milliseconds: float | None, expected_seconds: float
+) -> None:
+    config = NexTickPipelineConfig(
+        model_path="/tmp/dummy", delay_budget_ms=budget_milliseconds
+    )
+    budget_seconds = config.stage_factory_kwargs("thinker")["delay_budget_seconds"]
+    assert budget_seconds is None or isinstance(budget_seconds, float)
+    runner = make_runner()
+    adapter = NexTickThinkerAdapter(
+        runner.bundle, vocab_size=120, delay_budget_seconds=budget_seconds
+    )
+    decision = NexTickDecisionRequestData()
+    window_logits = [0.0, -100.0, -100.0, -100.0, -100.0, 0.0]
+    runner.choose_token(decision, 0.99, EOS_LOGIT, 7, window_logits)
+    assert adapter.close_decision(decision)["window_seconds"] == expected_seconds
+    assert runner.bundle.windows.delay_budget_seconds == 0.1
 
 
 @pytest.mark.parametrize(

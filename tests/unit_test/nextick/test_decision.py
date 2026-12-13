@@ -5,9 +5,12 @@ from __future__ import annotations
 import pytest
 
 from sglang_omni.models.nextick.decision import (
+    EVENT_ARRIVAL_TOLERANCE,
     DecodingRule,
+    TimedTextInput,
     WindowRule,
     choose_window_seconds,
+    deliver_timed_inputs,
     stays_silent,
     window_end_seconds,
 )
@@ -23,6 +26,43 @@ WINDOWS = WindowRule(
     floor_seconds=0.16,
     delay_budget_seconds=0.1,
 )
+
+
+def test_timed_inputs_wait_for_the_call_then_follow_prompt_order() -> None:
+    gated = TimedTextInput(at_seconds=0.25, text="tool result", after_call_seconds=0.16)
+    future = TimedTextInput(at_seconds=0.9, text="future")
+    boundary = TimedTextInput(at_seconds=0.64, text="boundary")
+    pending = [
+        TimedTextInput(at_seconds=0.2, text="last", kind_order=1),
+        gated,
+        TimedTextInput(at_seconds=0.3, text="second", position=2),
+        future,
+        TimedTextInput(
+            at_seconds=0.5, text="first", position=1, after_call_seconds=0.1
+        ),
+        boundary,
+    ]
+    texts, remaining = deliver_timed_inputs(pending, 0.16, 0.64)
+    assert texts == ["first", "second", "last"]
+    assert remaining == [gated, future, boundary]
+    assert deliver_timed_inputs(remaining, 0.64, 0.8) == (
+        ["tool result", "boundary"],
+        [future],
+    )
+
+
+def test_timed_input_boundaries_exclude_rounding_noise() -> None:
+    near_start = TimedTextInput(
+        at_seconds=0.4,
+        text="result",
+        after_call_seconds=0.32 - EVENT_ARRIVAL_TOLERANCE / 2,
+    )
+    near_end = TimedTextInput(
+        at_seconds=0.48 - EVENT_ARRIVAL_TOLERANCE / 2, text="arrival"
+    )
+    pending = [near_start, near_end]
+    assert deliver_timed_inputs(pending, 0.32, 0.48) == ([], pending)
+    assert deliver_timed_inputs(pending, 0.48, 0.64) == (["result", "arrival"], [])
 
 
 def test_first_step_multiplies_only_the_last_silent_decision() -> None:

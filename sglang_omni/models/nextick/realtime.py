@@ -11,7 +11,10 @@ from sglang_omni.models.nextick.session_adapter import DECISION_FORMAT
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import OutputChunk, SessionIdentity, SessionLimits
 from sglang_omni.serve.realtime.adapters import CoordinatorAdapter
-from sglang_omni.serve.realtime.manager import RealtimeDeployment, runtime_limits_for_pipeline
+from sglang_omni.serve.realtime.manager import (
+    RealtimeDeployment,
+    runtime_limits_for_pipeline,
+)
 from sglang_omni.serve.realtime.output import (
     OutputEvent,
     PluginChunk,
@@ -44,7 +47,9 @@ class NexTickOutput:
             pass
         if self.session_identity != output.session_identity or self.response_id is None:
             self.session_identity = output.session_identity
-            self.response_id = f"{output.session_identity.id}-o{output.session_identity.open_index}"
+            self.response_id = (
+                f"{output.session_identity.id}-o{output.session_identity.open_index}"
+            )
             self.transcript = ""
             yield ResponseStarted(self.response_id)
         else:
@@ -93,7 +98,7 @@ class NexTickOutput:
 def make_adapter(client: Client, limits: SessionLimits) -> CoordinatorAdapter:
     def request(config: SessionConfiguration) -> OmniRequest:
         if config.get("instructions"):
-            raise ValueError("NexTick uses its bundle's system prompt")
+            return OmniRequest(inputs={"instructions": config["instructions"]})
         else:
             return OmniRequest(inputs=None)
 
@@ -107,7 +112,9 @@ def make_adapter(client: Client, limits: SessionLimits) -> CoordinatorAdapter:
     )
 
 
-def deployment(client: Client, pipeline_config: NexTickPipelineConfig) -> RealtimeDeployment:
+def deployment(
+    client: Client, pipeline_config: NexTickPipelineConfig
+) -> RealtimeDeployment:
     limits = SessionLimits()
     return RealtimeDeployment(
         Capabilities(
@@ -118,7 +125,9 @@ def deployment(client: Client, pipeline_config: NexTickPipelineConfig) -> Realti
             tail_policy="flush",
         ),
         lambda: make_adapter(client, limits),
-        limits=runtime_limits_for_pipeline(pipeline_config, RuntimeLimits(cleanup_timeout_s=limits.operation_timeout_s)),
+        limits=runtime_limits_for_pipeline(
+            pipeline_config, RuntimeLimits(cleanup_timeout_s=limits.operation_timeout_s)
+        ),
         session_limits=limits,
         max_connections=pipeline_config.max_sessions,
     )

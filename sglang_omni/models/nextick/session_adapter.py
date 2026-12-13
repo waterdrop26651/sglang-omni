@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 from array import array
-from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
 
 import torch
 from sglang.srt.managers.schedule_batch import Req
@@ -14,7 +14,11 @@ from transformers import PreTrainedTokenizerBase
 
 from sglang_omni.models.nextick.bundle import NexTickBundle
 from sglang_omni.models.nextick.decision import (
+    TimedTextInput,
+    WindowRule,
     choose_window_seconds,
+    deliver_timed_inputs,
+    is_input_deliverable,
     window_end_seconds,
 )
 from sglang_omni.proto.request import OmniRequest, StagePayload
@@ -34,6 +38,8 @@ DECISION_FORMAT = "nextick.decision"
 @dataclass
 class NexTickSessionState:
     is_prompt_pending: bool = True
+    prompt_ids: list[int] | None = None
+    pending_inputs: list[TimedTextInput] = field(default_factory=list)
     # First-step P(<|chunk_eos|>) of the silent decisions since the model last spoke, oldest first.
     silent_run_probabilities: list[float] = field(default_factory=list)
     # Streamed audio units: the open window, the frames heard in it and the user speech onsets that may cut it short.
@@ -85,18 +91,69 @@ class NexTickThinkerAdapter(ARSessionAdapter):
         prompt_ids: list[int] | None = None,
         tokenizer: PreTrainedTokenizerBase | None = None,
         fixed_window_seconds: float | None = None,
+        delay_budget_seconds: float | None = None,
     ) -> None:
         self.bundle: NexTickBundle = bundle
         self.vocab_size: int = vocab_size
-        # The system prompt streamed sessions open with; whole-decision payloads carry their own.
+        # Default system prompt for streamed sessions without a per-session prompt.
         self.prompt_ids: list[int] | None = prompt_ids
-        # Decodes a decision's text for streamed sessions; replay checks read token ids only.
         self.tokenizer: PreTrainedTokenizerBase | None = tokenizer
         self.fixed_window_seconds: float | None = fixed_window_seconds
+        self.window_rule: WindowRule = (
+            replace(bundle.windows, delay_budget_seconds=delay_budget_seconds)
+            if delay_budget_seconds is not None and bundle.windows.window_seconds
+            else bundle.windows
+        )
         self.states: dict[SessionIdentity, NexTickSessionState] = {}
 
     def open(self, session_identity: SessionIdentity, request: OmniRequest) -> None:
-        self.states[session_identity] = NexTickSessionState()
+        state = NexTickSessionState()
+        inputs = request.inputs if isinstance(request.inputs, dict) else {}
+        raw_prompt_ids = inputs.get("prompt_ids")
+        if raw_prompt_ids is not None:
+            if (
+                not isinstance(raw_prompt_ids, Sequence)
+                or isinstance(raw_prompt_ids, (str, bytes, bytearray))
+                or any(type(token) is not int for token in raw_prompt_ids)
+            ):
+                raise ValueError("prompt_ids must be a sequence of integers")
+            else:
+                state.prompt_ids = [int(token) for token in raw_prompt_ids]
+        elif inputs.get("instructions"):
+            if self.tokenizer is None:
+                raise ValueError("NexTick session instructions require a tokenizer")
+            else:
+                prompt = self.tokenizer.apply_chat_template(
+                    [{"role": "system", "content": str(inputs["instructions"])}],
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+                state.prompt_ids = list(
+                    prompt["input_ids"] if isinstance(prompt, Mapping) else prompt
+                )
+        else:
+            pass
+
+        for index, item in enumerate(inputs.get("timed_inputs") or ()):
+            if not isinstance(item, Mapping):
+                raise ValueError("Each timed input must be a mapping")
+            else:
+                after_call_seconds = item.get("after_call_at")
+                state.pending_inputs.append(
+                    TimedTextInput(
+                        at_seconds=float(item["at"]),
+                        text=str(item["text"]),
+                        kind_order=int(item.get("kind_order", 0)),
+                        position=int(item.get("position", index)),
+                        after_call_seconds=(
+                            None
+                            if after_call_seconds is None
+                            else float(after_call_seconds)
+                        ),
+                    )
+                )
+        self.states[session_identity] = state
 
     def close(self, session_identity: SessionIdentity) -> None:
         self.states.pop(session_identity)
@@ -105,8 +162,8 @@ class NexTickThinkerAdapter(ARSessionAdapter):
         """An explicit interval takes precedence over a bundle's native schedule."""
         if self.fixed_window_seconds is not None:
             return self.fixed_window_seconds
-        elif not self.bundle.windows.window_seconds:
-            return self.bundle.windows.floor_seconds
+        elif not self.window_rule.window_seconds:
+            return self.window_rule.floor_seconds
         else:
             return None
 
@@ -116,7 +173,7 @@ class NexTickThinkerAdapter(ARSessionAdapter):
         chunk: TimedChunk,
         payload: StagePayload,
     ) -> ARSessionPreparation:
-        """Queue frames until the window ends. Speech can wake only an adaptive window."""
+        """Queue frames until the window ends. Speech and timed inputs can wake adaptive windows."""
         if "unit_end_seconds" not in payload.data:
             return ARSessionPreparation()
         else:
@@ -142,18 +199,23 @@ class NexTickThinkerAdapter(ARSessionAdapter):
                     )
                 else:
                     pass
-            windows = self.bundle.windows
+            arrivals = [
+                item.at_seconds
+                for item in state.pending_inputs
+                if is_input_deliverable(item, state.window_start_seconds)
+            ]
             window_seconds = (
-                windows.floor_seconds
+                self.window_rule.floor_seconds
                 if state.window_seconds is None
+                or any(arrival <= state.window_start_seconds for arrival in arrivals)
                 else state.window_seconds
             )
             end_seconds, _ = window_end_seconds(
                 state.window_start_seconds,
                 window_seconds,
-                windows.floor_seconds,
+                self.window_rule.floor_seconds,
                 float("inf"),
-                state.onset_seconds,
+                [*state.onset_seconds, *arrivals],
             )
         if payload.data["is_last"] or unit_end_seconds >= end_seconds - 1e-9:
             return ARSessionPreparation()
@@ -171,11 +233,30 @@ class NexTickThinkerAdapter(ARSessionAdapter):
         state = self.states[session_identity]
         if "unit_end_seconds" in payload.data:
             frames = torch.cat(state.queued_frames)
-            text_ids: list[int] = []
+            session_prompt_ids = (
+                state.prompt_ids if state.prompt_ids is not None else self.prompt_ids
+            )
             assert (
-                self.prompt_ids is not None
-            ), "streamed sessions need the adapter's system prompt"
-            prompt_ids = list(self.prompt_ids) if state.is_prompt_pending else []
+                session_prompt_ids is not None
+            ), "streamed sessions need a system prompt"
+            prompt_ids = list(session_prompt_ids) if state.is_prompt_pending else []
+            if state.pending_inputs:
+                ready_texts, state.pending_inputs = deliver_timed_inputs(
+                    state.pending_inputs,
+                    state.window_start_seconds,
+                    payload.data["unit_end_seconds"],
+                )
+            else:
+                ready_texts = []
+            if ready_texts:
+                assert self.tokenizer is not None, "timed inputs require a tokenizer"
+                text_ids: list[int] = list(
+                    self.tokenizer.encode(
+                        "\n".join(ready_texts), add_special_tokens=False
+                    )
+                )
+            else:
+                text_ids = []
             state.queued_frames.clear()
             state.window_start_seconds = payload.data["unit_end_seconds"]
             # An onset counts for a window it falls strictly inside, so one at this boundary may still cut the next.
@@ -266,7 +347,7 @@ class NexTickThinkerAdapter(ARSessionAdapter):
         state.window_seconds = (
             fixed_seconds
             if fixed_seconds is not None
-            else choose_window_seconds(window_probabilities, self.bundle.windows)
+            else choose_window_seconds(window_probabilities, self.window_rule)
         )
         request_data.decision_record = {
             "token_ids": token_ids,

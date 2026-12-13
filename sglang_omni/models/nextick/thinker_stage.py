@@ -164,10 +164,12 @@ class NexTickThinkerEngineBuilder(
         bundle: NexTickBundle,
         task: str,
         fixed_window_seconds: float | None = None,
+        delay_budget_seconds: float | None = None,
     ) -> None:
         self.bundle: NexTickBundle = bundle
         self.task: str = task
         self.fixed_window_seconds: float | None = fixed_window_seconds
+        self.delay_budget_seconds: float | None = delay_budget_seconds
 
     def resolve_checkpoint(self, model_path: str) -> str:
         return str(self.bundle.llm_dir)
@@ -227,6 +229,7 @@ class NexTickThinkerEngineBuilder(
             prompt_ids=self.bundle.prompt_ids[self.task],
             tokenizer=self.tokenizer,
             fixed_window_seconds=self.fixed_window_seconds,
+            delay_budget_seconds=self.delay_budget_seconds,
         )
         return None, None
 
@@ -270,6 +273,7 @@ def create_thinker(
     *,
     task: str,
     fixed_window_seconds: float | None = None,
+    delay_budget_seconds: float | None = None,
     dtype: str = "bfloat16",
     device: str | None = None,
     gpu_id: int | None = None,
@@ -279,6 +283,7 @@ def create_thinker(
         NexTickBundle.load(Path(model_path)),
         task,
         fixed_window_seconds=fixed_window_seconds,
+        delay_budget_seconds=delay_budget_seconds,
     ).build(
         model_path,
         dtype=dtype,
