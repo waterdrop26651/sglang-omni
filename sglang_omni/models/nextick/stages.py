@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +28,8 @@ from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.session import BatchedSessionHooks, SessionAppend, SessionScheduler
 from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
 from sglang_omni.utils.device import resolve_concrete_device
+
+logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16_000
 PCM16_SAMPLE_BYTES = 2
@@ -109,12 +113,17 @@ def create_perception(
 ) -> SessionScheduler:
     bundle_dir = Path(model_path)
     concrete_device = resolve_concrete_device(device, gpu_id)
+    started = time.perf_counter()
     audio_encoder = NexTickAudioEncoder(bundle_dir / "audio").to(concrete_device)
+    loaded = time.perf_counter()
     frontend = NexTickAudioFrontend(
         audio_encoder,
         capacity_sessions=max_open_sessions,
         graph_backend=current_platform.get_device_graph_backend(torch.device(concrete_device)) if graph_batch_sizes else None,
         graph_batch_sizes=tuple(size for size in graph_batch_sizes if size <= max_open_sessions),
+    )
+    logger.info(
+        f"NexTick audio encoder loaded in {loaded - started:.1f} s, graphs for {sorted(frontend.captured_batches)} sessions captured in {time.perf_counter() - loaded:.1f} s"
     )
     hooks = NexTickPerceptionHooks(NexTickBundle.load(bundle_dir), frontend, gather_window_ms)
     return SessionScheduler(hooks, max_open_sessions=max_open_sessions, max_concurrency=1)
