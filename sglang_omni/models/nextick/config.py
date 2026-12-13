@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: Apache-2.0
+"""NexTick's realtime pipeline: the streaming audio encoder, then the thinker that decides at the end of each window."""
+
+from __future__ import annotations
+
+from typing import ClassVar
+
+from pydantic import Field, JsonValue
+
+from sglang_omni.admission import REQUEST_TO_TOKEN_SLOTS_RESERVED_FOR_RETAINED_KV
+from sglang_omni.config.schema import (
+    EngineArgs,
+    EngineStageConfig,
+    FactoryArgs,
+    PipelineConfig,
+    PlacementConfig,
+    StageConfig,
+)
+
+PREFIX = "sglang_omni.models.nextick.stages"
+DEFAULT_MAX_SESSIONS = 16
+THINKER_MEMORY_FRACTION = 0.75
+ENCODER_GRAPH_BATCH_SIZES = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64]
+
+
+def stages() -> list[StageConfig]:
+    return [
+        StageConfig(
+            name="perception",
+            process="perception",
+            gpu=0,
+            factory_path=f"{PREFIX}.create_perception",
+            next="thinker",
+        ),
+        EngineStageConfig(
+            name="thinker",
+            process="thinker",
+            gpu=0,
+            factory_path=f"{PREFIX}.create_thinker",
+            factory=FactoryArgs(dtype="bfloat16"),
+            engine=EngineArgs(mem_fraction_static=THINKER_MEMORY_FRACTION),
+            terminal=True,
+        ),
+    ]
+
+
+class NexTickPipelineConfig(PipelineConfig):
+    realtime_deployment_factory: ClassVar[str] = "sglang_omni.models.nextick.realtime.deployment"
+    is_realtime_only: ClassVar[bool] = True
+    architecture: ClassVar[str] = "NexTickForDuplex"
+    stage_config_types: ClassVar[dict[str, type[StageConfig]]] = {"thinker": EngineStageConfig}
+    model_path: str
+    max_sessions: int = Field(default=DEFAULT_MAX_SESSIONS, ge=1)
+    # The system prompt sessions open with: "aqa" for spoken dialogue, "delegation" for tool calls.
+    task: str = "aqa"
+    encoder_gather_window_ms: float = Field(default=0.0, ge=0.0)
+    stages: list[StageConfig] = Field(default_factory=stages)
+    placement: PlacementConfig = Field(
+        default_factory=lambda: PlacementConfig(require_memory_fraction_for_colocation=False)
+    )
+
+    def stage_factory_kwargs(self, stage_name: str) -> dict[str, JsonValue]:
+        if stage_name == "perception":
+            return {
+                "max_open_sessions": self.max_sessions,
+                "graph_batch_sizes": ENCODER_GRAPH_BATCH_SIZES,
+                "gather_window_ms": self.encoder_gather_window_ms,
+            }
+        elif stage_name == "thinker":
+            return {
+                "task": self.task,
+                "server_args_overrides": {
+                    "max_running_requests": self.max_sessions + REQUEST_TO_TOKEN_SLOTS_RESERVED_FOR_RETAINED_KV
+                },
+            }
+        else:
+            return dict(super().stage_factory_kwargs(stage_name))
+
+
+EntryClass = NexTickPipelineConfig

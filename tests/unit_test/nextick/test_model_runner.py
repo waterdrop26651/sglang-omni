@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang_omni.models.nextick.bundle import NexTickBundle, NexTickTokenIds
-from sglang_omni.models.nextick.decision import DecodingRule, WindowRule
+from sglang_omni.models.nextick.decision import DecodingRule, SpeechOnsetRule, WindowRule
 from sglang_omni.models.nextick.model_runner import NexTickThinkerModelRunner
 from sglang_omni.models.nextick.session_adapter import (
     NexTickDecisionRequestData,
@@ -44,6 +44,9 @@ def make_runner(
             window_seconds=(0.16, 0.32, 0.64, 1.28, 2.56, 5.12),
             floor_seconds=0.16,
             delay_budget_seconds=0.1,
+        ),
+        speech_onsets=SpeechOnsetRule(
+            frame_seconds=0.08, speech_dbfs=-40.0, speech_frames=2
         ),
         prompt_ids={},
         allowed_tokens=torch.ones(120, dtype=torch.bool),

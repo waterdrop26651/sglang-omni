@@ -6,6 +6,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import torch
+
 # Decision windows end on the encoder's 160 ms chunk grid.
 GRID_SECONDS = 0.16
 
@@ -42,6 +44,24 @@ class WindowRule:
     window_seconds: tuple[float, ...]
     floor_seconds: float
     delay_budget_seconds: float
+
+
+@dataclass(frozen=True, kw_only=True)
+class SpeechOnsetRule:
+    """User speech that wakes a long window: speech_frames frames in a row whose RMS exceeds speech_dbfs."""
+
+    frame_seconds: float
+    speech_dbfs: float
+    speech_frames: int
+
+
+def speech_frame_flags(samples: torch.Tensor, rule: SpeechOnsetRule, sample_rate: int) -> list[bool]:
+    """Per whole frame of mono float samples, whether its RMS exceeds the rule's level."""
+    frame_samples = round(sample_rate * rule.frame_seconds)
+    frame_count = samples.shape[0] // frame_samples
+    frames = samples[: frame_count * frame_samples].reshape(frame_count, frame_samples).double()
+    rms = frames.pow(2).mean(1).sqrt().clamp_min(1e-10)
+    return (20 * torch.log10(rms) > rule.speech_dbfs).tolist()
 
 
 def expected_lateness_seconds(

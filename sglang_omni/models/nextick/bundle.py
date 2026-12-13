@@ -10,7 +10,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import load_file
 
-from sglang_omni.models.nextick.decision import DecodingRule, WindowRule
+from sglang_omni.models.nextick.decision import DecodingRule, SpeechOnsetRule, WindowRule
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -30,6 +30,7 @@ class NexTickBundle:
     token_ids: NexTickTokenIds
     decoding: DecodingRule
     windows: WindowRule
+    speech_onsets: SpeechOnsetRule
     prompt_ids: dict[str, list[int]]
     # Tokens greedy decoding may pick: text, <|chunk_eos|> and <|turn_eos|>; no other special token or padded row.
     allowed_tokens: torch.Tensor
@@ -48,6 +49,8 @@ class NexTickBundle:
             raise ValueError(
                 "NexTick serving reads windows before <|chunk_eos|> and writes it with the next extend"
             )
+        elif not schedule["early_wake"] or schedule["offset_wake_frames"] or schedule["onset_drop"]:
+            raise ValueError("NexTick serving wakes a long window at user speech onsets only")
         else:
             pass
         return cls(
@@ -70,6 +73,11 @@ class NexTickBundle:
                 window_seconds=tuple(ms / 1000 for ms in window_ms),
                 floor_seconds=(schedule["min_window_ms"] or window_ms[0]) / 1000,
                 delay_budget_seconds=schedule["delay_budget_ms"] / 1000,
+            ),
+            speech_onsets=SpeechOnsetRule(
+                frame_seconds=schedule["vad_frame_seconds"],
+                speech_dbfs=schedule["vad_dbfs"],
+                speech_frames=schedule["vad_frames"],
             ),
             prompt_ids=meta["prompt_ids"],
             allowed_tokens=load_file(bundle_dir / "allowed_tokens.safetensors")[
