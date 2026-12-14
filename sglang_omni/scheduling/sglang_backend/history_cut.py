@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 import torch
+from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
 from sglang.srt.session.session_controller import Session
 from sglang.srt.utils.common import ceil_align
 
@@ -241,6 +242,29 @@ def check_retained_kv_cut(
             else:
                 pass
     return checked_pools
+
+
+def check_history_cut_kv_cache(kv_cache: LayerKVCache) -> None:
+    # note (0xtoward): A quantized KV recipe returns a dequantized copy, so moving its rows would leave the cache unchanged.
+    if (
+        type(kv_cache) is not MHATokenToKVPool
+        or kv_cache.is_quantized_kv_cache
+        or kv_cache.kv_cache_layout != "nhd"
+    ):
+        raise ValueError(
+            f"History cuts require writable attention KV rows in NHD layout, got {type(kv_cache).__name__}. "
+            "Serve this cache with --window.sliding_window_mode off."
+        )
+    else:
+        pass
+
+
+def attention_kv_cache(kv_cache: LayerKVCache) -> LayerKVCache:
+    """Select the attention pool without moving hybrid recurrent state."""
+    if isinstance(kv_cache, HybridLinearKVPool):
+        return kv_cache.full_kv_pool
+    else:
+        return kv_cache
 
 
 def cut_retained_kv(

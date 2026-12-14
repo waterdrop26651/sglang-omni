@@ -52,6 +52,12 @@ For `AmphionLive-1.0-4B` and `AmphionLive-1.0-1.7B` (`Qwen3` full-attention), SG
 - The acoustic tail stores each request’s conditional and unconditional DiT rows together. Contiguous slots use KV views in eager mode. CUDA graphs use views for contiguous prefixes and indexed access for other slot layouts. Each request shares one semantic encoder slot across both branches.
 - The runner stages EOS flags before sampling and reads them after feedback encoding. For fixed preroll patches, the tail advances the random generator and updates conditioning. It skips a full DiT solve when every row in the same history-length group has a known patch. Cached steps still run to update persistent KV.
 
+### 5. Sliding-window history
+
+Each session needs KV space for its high watermark, reply header, 512 tool tokens, four control tokens and 32 extra slots. The pool reserves another 1,024 shared slots. Startup rejects undersized pools, attention KV without writable NHD rows, and layers with incompatible Neox RoPE caches. The Thinker drops the oldest whole frames toward the low watermark, keeping the system prompt and newest completed unit. If replay, inserts and the next frame still exceed capacity, only that session is rejected.
+
+A cut removes matching token IDs, attention KV, embedding spans and fusion rows. A frame abort preserves committed cuts and external Talker events. The 9B hybrid model cannot rebuild lost recurrent state across a cut, so admission checks for missing KV before the first cut and on every later frame. Fused Triton moves KV and rotates full or partial Neox keys in place. BF16 and FP16 results are bit-identical to eager PyTorch, and FP8 results are within 1 ULP. After a cut, a single unpaused rank checks the inbox once more to batch frames that arrived during the move.
+
 ## Export and Serving
 
 ### Export a Self-Contained Bundle
@@ -85,9 +91,11 @@ sgl-omni serve \
 
 For Hopper/H20 FP8 serving or dedicated-GPU Talker placement, set `quantization: fp8` and/or update `stages.talker.gpu` in the YAML config.
 
-## Validation Summary (A100-80GB, `ode_steps=10`)
+## Validation Summary
 
-### Full Full-Duplex-Bench v1.0 + v1.5 Accuracy Parity (1,225 / 1,225 Samples, 9B)
+Each table names its hardware; tables measured on different GPUs are never compared with each other. Unless noted, runs use `ode_steps=10`.
+
+### Full Full-Duplex-Bench v1.0 + v1.5 Accuracy Parity (A100-80GB, 1,225 / 1,225 Samples, 9B)
 
 | Subset | Samples | Metric | PyTorch Offline | SGLang-Omni (`ode=10`) |
 | --- | ---: | --- | ---: | ---: |
@@ -102,7 +110,7 @@ For Hopper/H20 FP8 serving or dedicated-GPU Talker placement, set `quantization:
 | v1.5 `background_speech` | 100 | Stop / Resp | `1.0847 s` / `0.9425 s` | `1.0740 s` / `0.8898 s` |
 | UTMOS (speaking outputs) | 954 vs 958 | Mean / Median ↑ | `4.3130` / `4.3779` | `4.3071` / `4.3791` |
 
-### 1x Real-Time Replay Wall-Clock Latency (`--audio-clock wall`, `ode_steps=10`)
+### 1x Real-Time Replay Wall-Clock Latency (A100-80GB, `--audio-clock wall`, `ode_steps=10`)
 
 | Model | N=1 `first_audio` p50 | N=1 `frame_ms` p50 | N=1 `audio_rtf` p50 | N=1 `c200` | N=2 `frame_ms` p50 | N=2 `c200` | VRAM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -110,13 +118,29 @@ For Hopper/H20 FP8 serving or dedicated-GPU Talker placement, set `quantization:
 | `AmphionLive-1.0-4B` (Prefill CG) | `551 ms` | `45.5 ms` | `0.838` | `100%` | `56.1 ms` | `100%` | `46.2 GiB` |
 | `AmphionLive-1.0-1.7B` (Prefill CG) | `548 ms` | `42.1 ms` | `0.839` | `100%` | `54.5 ms` | `100%` | `39.9 GiB` |
 
-### Full FD-Bench v1.5 Wall-Clock Validation (498 / 498 Samples per Model, `N=2`, `--audio-clock wall`)
+### Full FD-Bench v1.5 Wall-Clock Validation (A100-80GB, 498 / 498 Samples per Model, `N=2`, `--audio-clock wall`)
 
 | Model | OK | `frame_ms` p50 | `first_audio` p50 | `c200` | `user_interruption` Stop / Resp | UTMOS Mean / Median |
 | --- | :---: | ---: | ---: | ---: | ---: | :---: |
 | `AmphionLive-1.0-9B` (Hybrid CG) | 498/498 | `71.4 ms` | `600.3 ms` | `97.4%` | `1.472 s` / `1.548 s` | `4.261` / `4.347` |
 | `AmphionLive-1.0-4B` (Prefill CG) | 498/498 | `68.6 ms` | `590.9 ms` | `98.8%` | `1.167 s` / `1.795 s` | `4.238` / `4.322` |
 | `AmphionLive-1.0-1.7B` (Prefill CG) | 498/498 | `61.9 ms` | `556.4 ms` | `97.8%` | `1.025 s` / `1.441 s` | `4.116` / `4.188` |
+
+### High-Concurrency Sliding-Window Validation (H20-3e 141 GB, SM90, sglang==1.0.0)
+
+Both arms used fused Triton cuts, default windows and BF16 KV. Only the extra inbox check changed. Each latency cell shows two interleaved fresh-server runs as `no_redrain` → `redrain`, with the two repeats separated by a slash.
+
+| Model | `N`, frames, window | Cuts (waves) | Errors / leaks | Peak VRAM | `cut_wave` p50, no_redrain → redrain | `cut_wave` max, no_redrain → redrain |
+| --- | --- | ---: | :---: | ---: | ---: | ---: |
+| `AmphionLive-1.0-9B` (Hybrid CG, `99.87%` hits) | 8, 13,500 (18 min), `12288/8192` | 8 (6) | 0 / 0 | `21.89 GiB` | `76.2 / 6,046.6 -> 38.7 / 38.2 ms` (`+17.2 ms` overhead) | `8,822 / 10,098 -> 74.9 / 75.1 ms` |
+| `AmphionLive-1.0-4B` (Dense) | 16, 4,800, `4096/2560` | 16 (3) | 0 / 0 | `18.75 GiB` | `145.2 / 105.6 -> 110.8 / 114.0 ms` (overhead `+54.9 -> +42.0 ms`) | `180.0 / 145.5 -> 148.1 / 149.2 ms` |
+| `AmphionLive-1.0-1.7B` (Dense) | 24, 4,800, `4096/2560` | 24 (2) | 0 / 0 | `16.15 GiB` | `74.3 / 74.4 -> 74.4 / 89.2 ms` | `200.0 / 182.1 -> 226.5 / 229.3 ms` |
+
+The extra inbox check targets the multi-second stalls on 9B Hybrid. Maximum latency fell from 8,822 / 10,098 ms to 74.9 / 75.1 ms. A separate 9B `redrain` run with eight sessions recorded a maximum of 56.0 ms. On 1.7B, maximum latency rose from 200.0 / 182.1 ms to 226.5 / 229.3 ms.
+
+- **Hopper SM90 native FP8 KV.** 9B `N=8` (`window=2048/1024`, 2,500 frames, 6 cuts) runs cleanly in `fp8_e4m3` (`cut_wave` max `32.2 ms`, `99.92%` CG hits) and `fp8_e5m2` (`37.8 ms`, `99.88%`) at `18.42 GiB` with `0` errors or leaks.
+- **Quality and boundaries.** On 3,600-frame Full-Duplex-Bench v1.5 speech (`window=2048/1024`, 2 cuts), 9B and 4B keep `100%` pre-cut parity, `100%` post-cut barge-in agreement, and post-cut yield MAE `4.25e-5` (9B) / `1.04e-4` (4B), and 4B recalls the planted `BLUE-FALCON-42` verbatim. Adversarial churn, mid-cut abort, idle-pause, and insert checks (`5/5` on 9B, `48` cuts), `window=off` `ContextExhaustedError`, and startup fail-fast `ValueError` all pass with `0` leaks.
+- **Live streaming.** A colocated 1.7B server with `mps: auto` and a 1,024/512 window handled two concurrent 1,800-frame Full-Duplex-Bench v1.5 calls over `/v1/realtime`. Both calls maintained continuous 48 kHz audio across four cuts and passed all ten checks.
 
 ## Testing
 

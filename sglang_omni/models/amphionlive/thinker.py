@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import re
@@ -19,6 +20,7 @@ from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.hf_transformers import get_tokenizer
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler import GenerationBatchResult
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -37,7 +39,10 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from transformers import PretrainedConfig, PreTrainedTokenizerBase
 
-from sglang_omni.admission import REQUEST_TO_TOKEN_SLOTS_RESERVED_FOR_RETAINED_KV
+from sglang_omni.admission import (
+    REQUEST_TO_TOKEN_SLOTS_RESERVED_FOR_RETAINED_KV,
+    ContextExhaustedError,
+)
 from sglang_omni.model_runner.base import ModelRunner
 from sglang_omni.model_runner.model_worker import ModelWorker
 from sglang_omni.model_runner.prefill_inputs import (
@@ -47,6 +52,8 @@ from sglang_omni.model_runner.prefill_inputs import (
 from sglang_omni.models.amphionlive.config import (
     DEFAULT_COALESCE_MS,
     EXTRA_THINKER_REQUEST_SLOTS,
+    AmphionLiveContextWindowConfig,
+    AmphionLiveDenseContextWindowConfig,
 )
 from sglang_omni.models.amphionlive.fusion import (
     DuplexHeads,
@@ -75,7 +82,15 @@ from sglang_omni.scheduling.omni_scheduler import OmniScheduler
 from sglang_omni.scheduling.sglang_backend.ar_session import (
     ARSessionAdapter,
     ARSessionPreparation,
+    SessionUnit,
 )
+from sglang_omni.scheduling.sglang_backend.history_cut import (
+    HistoryCut,
+    NeoxKeyPositionShifter,
+    attention_kv_cache,
+    check_history_cut_kv_cache,
+)
+from sglang_omni.scheduling.sglang_backend.history_cut_kernels import LayerKVCache
 from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
 from sglang_omni.scheduling.sglang_backend.request_data import SGLangARRequestData
 from sglang_omni.scheduling.types import (
@@ -97,7 +112,19 @@ DUPLEX_HEAD_WEIGHT_PREFIXES: tuple[str, ...] = (
     "fusion.",
 )
 DEFAULT_CONTEXT_LENGTH = 16384
-DEFAULT_MAX_TOOL_TOKENS = 512
+MAX_TOOL_TOKENS = 512
+# note (wangzihao): Reserve the decision and boundary tokens around a reply header and tool call.
+BURST_CONTROL_TOKENS = 4
+# note (wangzihao): Covers the carried output token and SGLang's admission headroom past a unit's own slots.
+PER_SESSION_UNIT_HEADROOM_TOKENS = 32
+# note (wangzihao): Leave one shared reserve for page rounding when sessions burst together.
+KV_POOL_HEADROOM_TOKENS = 1024
+# note (wangzihao): Bound duplicate yield suppression to recent replies in long calls.
+MAX_YIELDED_REPLY_IDS = 64
+# note (wangzihao): Limit how much of a dense window one frame can consume in queued text.
+MAX_PENDING_INSERT_TOKENS = 2048
+# note (wangzihao): Leave space for colocated Perception and Talker at full occupancy without a window.
+UNWINDOWED_SESSION_KV_TOKENS = 4096
 DEFAULT_VOICE_RMS_THRESHOLD = 0.02
 DEFAULT_REPLAY_MAX_FRAMES = 25
 RECENT_USER_HISTORY_FRAMES = 64
@@ -217,6 +244,11 @@ def checked_tool_call(
         text=call_text,
         delegate_mode=resolved_delegate_mode,
     )
+
+
+def max_burst_tokens(header_token_count: int, max_tool_tokens: int) -> int:
+    """Reserve a reply header and a complete tool call after the frame prompt."""
+    return header_token_count + max_tool_tokens + BURST_CONTROL_TOKENS
 
 
 def seconds_to_frame_count(duration_seconds: float) -> int:
@@ -473,26 +505,10 @@ class DeferredOpening:
 
 
 @dataclass(kw_only=True)
-class AmphionLiveSessionState:
-    """Per-session 80 ms full-duplex state retained across streaming units."""
+class TurnCursorState:
+    """Frame and reply state restored together when a unit aborts."""
 
-    mode: SessionMode
-    decode_preset: DecodePresetSpec
-    system_ids: list[int]
     prev_token_id: int
-    idle_pause: bool = False
-    replay_barge_in: bool = True
-    replay_max_frames: int = DEFAULT_REPLAY_MAX_FRAMES
-    max_tool_tokens: int = DEFAULT_MAX_TOOL_TOKENS
-    voice_rms_threshold: float = DEFAULT_VOICE_RMS_THRESHOLD
-    yield_null_logit_penalty: float = 0.0
-    force_reply_frames: int = 0
-    force_min_speech_blocks: int = 5
-    force_result_frames: int = 0
-    force_yield_blocks: int = 0
-    apply_bias_window: bool = True
-    fusion_rows: list[torch.Tensor] = field(default_factory=list)
-    opening_chunk: TimedChunk | None = None
     position_count: int = 0
     fusion_history: torch.Tensor | None = None
     yield_audio_history: torch.Tensor | None = None
@@ -506,6 +522,7 @@ class AmphionLiveSessionState:
     pending_inserts: list[list[int]] = field(default_factory=list)
     block_listening: list[bool] = field(default_factory=list)
     block_talking_over: list[bool] = field(default_factory=list)
+    block_history_base_index: int = 0
     last_voice_frame: int | None = None
     answered: bool = True
     recent_yield_probs: list[float] = field(default_factory=list)
@@ -525,9 +542,40 @@ class AmphionLiveSessionState:
     pending_replay_users: list[torch.Tensor] | None = None
     is_idle_paused: bool = False
     quiet_frames_since_reply: int = 0
+    yielded_reply_ids: deque[int] = field(
+        default_factory=lambda: deque(maxlen=MAX_YIELDED_REPLY_IDS)
+    )
+
+
+@dataclass(kw_only=True)
+class AmphionLiveSessionState:
+    """Per-session 80 ms full-duplex state retained across streaming units."""
+
+    mode: SessionMode
+    decode_preset: DecodePresetSpec
+    system_ids: list[int]
+    cursor: TurnCursorState
+    idle_pause: bool = False
+    replay_barge_in: bool = True
+    replay_max_frames: int = DEFAULT_REPLAY_MAX_FRAMES
+    max_tool_tokens: int = MAX_TOOL_TOKENS
+    voice_rms_threshold: float = DEFAULT_VOICE_RMS_THRESHOLD
+    yield_null_logit_penalty: float = 0.0
+    force_reply_frames: int = 0
+    force_min_speech_blocks: int = 5
+    force_result_frames: int = 0
+    force_yield_blocks: int = 0
+    apply_bias_window: bool = True
+    opening_chunk: TimedChunk | None = None
+    # note (wangzihao): The pinned prefix and completed units must survive a later frame abort.
+    pinned_fusion_rows: torch.Tensor | None = None
+    completed_unit_fusion_rows: list[torch.Tensor] = field(default_factory=list)
+    unit_starts: list[int] = field(default_factory=list)
+    in_flight_fusion_rows: list[torch.Tensor] = field(default_factory=list)
+    unit_rollback: TurnCursorState | None = None
+    history_cut_count: int = 0
     talker_speaking: bool = False
     talker_speaking_reply_id: int | None = None
-    yielded_reply_ids: set[int] = field(default_factory=set)
 
     def update_talker_speaking(
         self,
@@ -535,58 +583,166 @@ class AmphionLiveSessionState:
         *,
         reply_id: int | None = None,
     ) -> None:
-        """Update Stage 2 Talker playback status and retire finished replies once silent."""
-        if (
-            not speaking
-            and reply_id is not None
-            and self.active_reply is not None
-            and reply_id != self.active_reply.reply_id
-        ):
+        """A Talker stop retires a finished reply even if the current frame aborts."""
+        if not speaking:
+            retired_reply_id = None
+            for cursor in (self.cursor, self.unit_rollback):
+                if cursor is None or cursor.active_reply is None:
+                    continue
+                else:
+                    reply = cursor.active_reply
+                if reply_id is not None and reply_id != reply.reply_id:
+                    continue
+                elif reply.text_finished or reply.reply_id == retired_reply_id:
+                    retired_reply_id = reply.reply_id
+                    cursor.active_reply = None
+                else:
+                    pass
+            active_reply = self.cursor.active_reply
+            if active_reply is not None and reply_id not in (
+                None,
+                active_reply.reply_id,
+            ):
+                return
+            else:
+                pass
+        else:
+            pass
+        self.talker_speaking = speaking
+        self.talker_speaking_reply_id = reply_id
+
+    def is_reply_speaking(self) -> bool:
+        reply = self.cursor.active_reply
+        return (
+            reply is not None
+            and reply.reply_id not in self.cursor.yielded_reply_ids
+            and not reply.speech_pending
+            and (self.talker_speaking or not reply.text_finished)
+        )
+
+    def has_vad_block(self, block_index: int) -> bool:
+        return (
+            self.cursor.block_history_base_index
+            <= block_index
+            < self.cursor.block_history_base_index + len(self.cursor.block_listening)
+        )
+
+    def append_vad_block(
+        self, is_listening: bool, is_talking_over: bool, user_frame_lag: int
+    ) -> None:
+        cursor = self.cursor
+        cursor.block_listening.append(is_listening)
+        cursor.block_talking_over.append(is_talking_over)
+        # note (wangzihao): Each speech block can cost one full quiet gap, plus one user lag for the whole scan.
+        speech_blocks = self.decode_preset.min_user_speech_frames * (
+            1 + USER_RUN_QUIET_TOLERANCE_FRAMES
+        )
+        kept_blocks = user_frame_lag + max(RECENT_USER_HISTORY_FRAMES, speech_blocks)
+        if len(cursor.block_listening) >= 2 * kept_blocks:
+            dropped_blocks = len(cursor.block_listening) - kept_blocks
+            cursor.block_listening = cursor.block_listening[dropped_blocks:]
+            cursor.block_talking_over = cursor.block_talking_over[dropped_blocks:]
+            cursor.block_history_base_index += dropped_blocks
+        else:
+            pass
+
+    def is_speech_at(self, block_index: int, *, over_reply: bool = False) -> bool:
+        cursor = self.cursor
+        if not self.has_vad_block(block_index):
+            return False
+        elif over_reply:
+            return cursor.block_talking_over[
+                block_index - cursor.block_history_base_index
+            ]
+        else:
+            return cursor.block_listening[block_index - cursor.block_history_base_index]
+
+    def record_unit_rollback(self) -> None:
+        cursor = self.cursor
+        reply = cursor.active_reply
+        self.unit_rollback = replace(
+            cursor,
+            pending_inserts=cursor.pending_inserts.copy(),
+            pending_replay_users=(
+                None
+                if cursor.pending_replay_users is None
+                else cursor.pending_replay_users.copy()
+            ),
+            pending_barge_frames=(
+                None
+                if cursor.pending_barge_frames is None
+                else cursor.pending_barge_frames.copy()
+            ),
+            block_listening=cursor.block_listening.copy(),
+            block_talking_over=cursor.block_talking_over.copy(),
+            recent_users=cursor.recent_users.copy(),
+            recent_yield_probs=cursor.recent_yield_probs.copy(),
+            yielded_reply_ids=cursor.yielded_reply_ids.copy(),
+            active_reply=(
+                None
+                if reply is None
+                else replace(reply, token_ids=reply.token_ids.copy())
+            ),
+        )
+
+    def restore_unit_rollback(self) -> None:
+        if self.unit_rollback is not None:
+            self.cursor = self.unit_rollback
+            self.unit_rollback = None
+            self.in_flight_fusion_rows = []
+        else:
+            pass
+
+    def is_quiet_frame(self, is_listening: bool) -> bool:
+        cursor = self.cursor
+        return (
+            self.idle_pause
+            and not is_listening
+            and cursor.deferred_opening is None
+            and cursor.active_reply is None
+            and not cursor.is_open
+            and not cursor.in_header
+            and not cursor.pending_inserts
+            and not cursor.yield_consumed
+            and cursor.pending_replay_users is None
+        )
+
+    def commit_in_flight_unit(self) -> None:
+        """Commit a complete frame and pin any leading system rows."""
+        if not self.in_flight_fusion_rows:
+            self.unit_rollback = None
             return
         else:
             pass
-        self.talker_speaking = bool(speaking)
-        self.talker_speaking_reply_id = reply_id
-        if (
-            not self.talker_speaking
-            and self.active_reply is not None
-            and self.active_reply.text_finished
-        ):
-            self.active_reply = None
+        chunks = self.in_flight_fusion_rows
+        unit_rows = chunks[0] if len(chunks) == 1 else torch.cat(chunks)
+        if self.pinned_fusion_rows is None:
+            pinned_length = len(self.system_ids)
+            self.pinned_fusion_rows = unit_rows[:pinned_length].clone()
+            unit_rows = unit_rows[pinned_length:].clone()
+            unit_start = pinned_length
         else:
-            pass
-
-    def is_reply_speaking(self) -> bool:
-        """Return whether the active reply can yield while speaking or generating text."""
-        return (
-            self.active_reply is not None
-            and self.active_reply.reply_id not in self.yielded_reply_ids
-            and not self.active_reply.speech_pending
-            and (self.talker_speaking or not self.active_reply.text_finished)
-        )
-
-    def is_speech_at(self, block_index: int, *, over_reply: bool = False) -> bool:
-        if not 0 <= block_index < len(self.block_listening):
-            return False
-        elif over_reply:
-            return self.block_talking_over[block_index]
-        else:
-            return self.block_listening[block_index]
+            unit_start = self.cursor.position_count - int(unit_rows.shape[0])
+        self.completed_unit_fusion_rows.append(unit_rows)
+        self.unit_starts.append(unit_start)
+        self.in_flight_fusion_rows = []
+        self.unit_rollback = None
 
     def is_bias_open(self, frame_index: int, user_frame_lag: int) -> bool:
+        cursor = self.cursor
         if not self.apply_bias_window:
             return True
         else:
             pass
         if self.is_speech_at(frame_index - user_frame_lag, over_reply=False):
-            self.last_voice_frame = frame_index
-            self.answered = False
+            cursor.last_voice_frame = frame_index
+            cursor.answered = False
         else:
             pass
-        if self.answered or self.last_voice_frame is None:
+        if cursor.answered or cursor.last_voice_frame is None:
             return False
         else:
-            frames_since_voice = frame_index - self.last_voice_frame
+            frames_since_voice = frame_index - cursor.last_voice_frame
             bias_start, bias_end = self.decode_preset.bias_window
             return bias_start <= frames_since_voice <= bias_end
 
@@ -596,10 +752,7 @@ class AmphionLiveSessionState:
         block_index = frame_index - user_frame_lag
         speech_run = 0
         quiet_run = 0
-        while (
-            0 <= block_index < len(self.block_listening)
-            and speech_run < min_user_speech_frames
-        ):
+        while self.has_vad_block(block_index) and speech_run < min_user_speech_frames:
             if self.is_speech_at(block_index, over_reply=True):
                 speech_run += 1
                 quiet_run = 0
@@ -613,25 +766,27 @@ class AmphionLiveSessionState:
         return speech_run
 
     def is_result_unanswered(self, frame_index: int, user_frame_lag: int) -> bool:
-        if self.result_wait_frames is None:
+        cursor = self.cursor
+        if cursor.result_wait_frames is None:
             return False
         else:
             pass
         user_talking = self.is_speech_at(frame_index - user_frame_lag, over_reply=False)
         if (
-            self.active_reply is not None
-            or self.is_open
-            or self.in_header
-            or self.yield_consumed
+            cursor.active_reply is not None
+            or cursor.is_open
+            or cursor.in_header
+            or cursor.yield_consumed
             or user_talking
         ):
-            self.result_wait_frames = 0
+            cursor.result_wait_frames = 0
             return False
         else:
-            self.result_wait_frames += 1
-            return self.result_wait_frames >= self.force_result_frames
+            cursor.result_wait_frames += 1
+            return cursor.result_wait_frames >= self.force_result_frames
 
     def should_force_reply(self, frame_index: int, user_frame_lag: int) -> bool:
+        cursor = self.cursor
         if self.is_result_unanswered(frame_index, user_frame_lag):
             return True
         elif self.force_reply_frames <= 0:
@@ -639,65 +794,69 @@ class AmphionLiveSessionState:
         else:
             pass
         block_index = frame_index - user_frame_lag
-        if self.active_reply is None and 0 <= block_index < len(self.block_listening):
+        if cursor.active_reply is None and self.has_vad_block(block_index):
             if self.is_speech_at(block_index, over_reply=False):
-                self.force_speech_run += 1
-                if self.force_speech_run >= self.force_min_speech_blocks:
-                    self.force_voice_blocks = max(
-                        self.force_voice_blocks, self.force_speech_run
+                cursor.force_speech_run += 1
+                if cursor.force_speech_run >= self.force_min_speech_blocks:
+                    cursor.force_voice_blocks = max(
+                        cursor.force_voice_blocks, cursor.force_speech_run
                     )
                 else:
                     pass
-                if self.force_voice_blocks >= self.force_min_speech_blocks:
-                    self.force_last_voice_frame = frame_index
+                if cursor.force_voice_blocks >= self.force_min_speech_blocks:
+                    cursor.force_last_voice_frame = frame_index
                 else:
                     pass
             else:
-                self.force_speech_run = 0
+                cursor.force_speech_run = 0
         else:
             pass
         if (
-            self.force_last_voice_frame is None
-            or self.force_voice_blocks < self.force_min_speech_blocks
+            cursor.force_last_voice_frame is None
+            or cursor.force_voice_blocks < self.force_min_speech_blocks
         ):
             return False
         elif (
-            self.active_reply is not None
-            or self.is_open
-            or self.in_header
-            or self.yield_consumed
+            cursor.active_reply is not None
+            or cursor.is_open
+            or cursor.in_header
+            or cursor.yield_consumed
         ):
             return False
         else:
-            return frame_index - self.force_last_voice_frame >= self.force_reply_frames
+            return (
+                frame_index - cursor.force_last_voice_frame >= self.force_reply_frames
+            )
 
     def mark_answered(self) -> None:
-        self.answered = True
-        self.result_wait_frames = None
-        self.force_voice_blocks = 0
-        self.force_last_voice_frame = None
-        self.force_speech_run = 0
+        cursor = self.cursor
+        cursor.answered = True
+        cursor.result_wait_frames = None
+        cursor.force_voice_blocks = 0
+        cursor.force_last_voice_frame = None
+        cursor.force_speech_run = 0
 
     def check_talked_over(
         self, frame_index: int, user_frame_lag: int, *, speaking: bool
     ) -> bool:
+        cursor = self.cursor
         if self.force_yield_blocks <= 0 or not speaking:
-            self.talk_over_run = 0
-            self.talk_over_quiet = 0
+            cursor.talk_over_run = 0
+            cursor.talk_over_quiet = 0
             return False
         else:
             pass
         if self.is_speech_at(frame_index - user_frame_lag, over_reply=True):
-            self.talk_over_run += 1
-            self.talk_over_quiet = 0
+            cursor.talk_over_run += 1
+            cursor.talk_over_quiet = 0
         else:
-            self.talk_over_quiet += 1
-            if self.talk_over_quiet > BARGE_IN_QUIET_TOLERANCE_FRAMES:
-                self.talk_over_run = 0
-                self.talk_over_quiet = 0
+            cursor.talk_over_quiet += 1
+            if cursor.talk_over_quiet > BARGE_IN_QUIET_TOLERANCE_FRAMES:
+                cursor.talk_over_run = 0
+                cursor.talk_over_quiet = 0
             else:
                 pass
-        return self.talk_over_run >= self.force_yield_blocks
+        return cursor.talk_over_run >= self.force_yield_blocks
 
     def collect_barge_frames(
         self, frame_index: int, user_frame_lag: int, reply: ActiveReplyState | None
@@ -729,7 +888,7 @@ class AmphionLiveSessionState:
         else:
             frames = [
                 user_embed
-                for recorded_frame, user_embed, was_closed in self.recent_users
+                for recorded_frame, user_embed, was_closed in self.cursor.recent_users
                 if onset_frame <= recorded_frame <= frame_index and not was_closed
             ]
             if not frames:
@@ -746,19 +905,20 @@ class AmphionLiveSessionState:
         user_run: int,
     ) -> tuple[bool, float]:
         """Windowed yield score and speech-confirmation gate matching deferred_listening.py."""
+        cursor = self.cursor
         window_size = max(1, int(self.decode_preset.yield_window))
         if not consumed and speaking:
-            self.recent_yield_probs = (self.recent_yield_probs + [float(yield_prob)])[
-                -window_size:
-            ]
+            cursor.recent_yield_probs = (
+                cursor.recent_yield_probs + [float(yield_prob)]
+            )[-window_size:]
         else:
-            self.recent_yield_probs = []
+            cursor.recent_yield_probs = []
         keep_probability = 1.0
-        for probability in self.recent_yield_probs:
+        for probability in cursor.recent_yield_probs:
             keep_probability *= 1.0 - probability
         window_score = 1.0 - keep_probability
         fires = (
-            bool(self.recent_yield_probs)
+            bool(cursor.recent_yield_probs)
             and window_score >= self.decode_preset.yield_threshold
         )
 
@@ -768,21 +928,21 @@ class AmphionLiveSessionState:
             grace_frames = int(self.decode_preset.yield_speech_grace_frames)
             if grace_frames > 0:
                 if not speaking or consumed:
-                    self.last_confirmed_speech = None
-                elif confirmed and self.active_reply is not None:
-                    self.last_confirmed_speech = (
-                        self.active_reply.reply_id,
-                        self.frame_index,
+                    cursor.last_confirmed_speech = None
+                elif confirmed and cursor.active_reply is not None:
+                    cursor.last_confirmed_speech = (
+                        cursor.active_reply.reply_id,
+                        cursor.frame_index,
                     )
                 elif (
                     fires
-                    and self.last_confirmed_speech is not None
-                    and self.active_reply is not None
+                    and cursor.last_confirmed_speech is not None
+                    and cursor.active_reply is not None
                 ):
-                    recorded_reply_id, recorded_frame = self.last_confirmed_speech
+                    recorded_reply_id, recorded_frame = cursor.last_confirmed_speech
                     confirmed = (
-                        recorded_reply_id == self.active_reply.reply_id
-                        and 0 < self.frame_index - recorded_frame <= grace_frames
+                        recorded_reply_id == cursor.active_reply.reply_id
+                        and 0 < cursor.frame_index - recorded_frame <= grace_frames
                     )
                 else:
                     pass
@@ -790,15 +950,15 @@ class AmphionLiveSessionState:
                 pass
 
             if not speaking or consumed:
-                self.yield_pending = False
-            elif fires or self.yield_pending:
+                cursor.yield_pending = False
+            elif fires or cursor.yield_pending:
                 if confirmed:
                     fires = True
-                    self.yield_pending = False
+                    cursor.yield_pending = False
                 else:
-                    self.yields_held += int(fires)
+                    cursor.yields_held += int(fires)
                     fires = False
-                    self.yield_pending = user_run > 0
+                    cursor.yield_pending = user_run > 0
             else:
                 pass
         else:
@@ -881,19 +1041,24 @@ def slice_fusion_suffix(
     uncached_positions: int,
 ) -> list[torch.Tensor]:
     """Slice the exact trailing uncached fusion rows aligned with session KV."""
-    if cached_positions + uncached_positions != state.position_count:
+    if cached_positions + uncached_positions != state.cursor.position_count:
         raise RuntimeError(
             "AmphionLive fusion history is not aligned with session KV: "
             f"cached={cached_positions} uncached={uncached_positions} "
-            f"position_count={state.position_count}"
+            f"position_count={state.cursor.position_count}"
         )
     else:
         pass
+    newest_first_blocks = itertools.chain(
+        reversed(state.in_flight_fusion_rows),
+        reversed(state.completed_unit_fusion_rows),
+        [] if state.pinned_fusion_rows is None else [state.pinned_fusion_rows],
+    )
     remaining_positions = uncached_positions
     suffix_blocks: list[torch.Tensor] = []
-    for block in reversed(state.fusion_rows):
+    for block in newest_first_blocks:
         take_positions = min(remaining_positions, int(block.shape[0]))
-        suffix_blocks.append(block[-take_positions:])
+        suffix_blocks.append(block[int(block.shape[0]) - take_positions :])
         remaining_positions -= take_positions
         if remaining_positions == 0:
             break
@@ -1029,7 +1194,7 @@ def materialize_prefill_fusion_batch(
                     replay_pads,
                     replay_users.to(device=device, dtype=embed_dtype),
                     torch.ones((1, replay_length), dtype=torch.bool, device=device),
-                    history=state.fusion_history,
+                    history=state.cursor.fusion_history,
                 )
                 append_fusion_history(state, projected_replay, fusion_history_len)
                 unit_data.fusion_window_ms += (
@@ -1050,7 +1215,7 @@ def materialize_prefill_fusion_batch(
                     torch.zeros(
                         (1, len(plan.insert_ids)), dtype=torch.bool, device=device
                     ),
-                    history=state.fusion_history,
+                    history=state.cursor.fusion_history,
                 )
                 append_fusion_history(state, projected_inserts, fusion_history_len)
                 unit_data.fusion_window_ms += (
@@ -1087,7 +1252,7 @@ def materialize_prefill_fusion_batch(
             token_in_values.append([plan.token_in])
             consumed_flags.append(plan.yield_consumed)
             closed_flags.append([plan.is_closed_slot])
-            fusion_histories.append(state.fusion_history)
+            fusion_histories.append(state.cursor.fusion_history)
         slot_text_embeds = embed_layer(
             torch.tensor(token_in_values, dtype=torch.long, device=device)
         )
@@ -1133,17 +1298,17 @@ def materialize_prefill_fusion_batch(
         else:
             new_fusion_rows = slot_row
         assert int(new_fusion_rows.shape[0]) == plan.expected_new_positions
-        state.fusion_rows.append(new_fusion_rows)
-        state.position_count += plan.expected_new_positions
+        state.in_flight_fusion_rows.append(new_fusion_rows)
+        state.cursor.position_count += plan.expected_new_positions
         slot_user_embed = projected_users_detached[unit_index : unit_index + 1].clone()
         if state.replay_barge_in:
-            state.recent_users.append(
+            state.cursor.recent_users.append(
                 (unit_data.frame_index, slot_user_embed, plan.is_closed_slot)
             )
         else:
             pass
         if plan.yield_consumed and plan.pending_barge_frames is not None:
-            state.pending_replay_users = [
+            state.cursor.pending_replay_users = [
                 *plan.pending_barge_frames,
                 slot_user_embed,
             ]
@@ -1159,12 +1324,12 @@ def append_fusion_history(
 ) -> None:
     """Append projected fusion frames and retain the causal lookback tail."""
     if max_history_frames <= 0:
-        state.fusion_history = None
-    elif state.fusion_history is None:
-        state.fusion_history = projected_step[:, -max_history_frames:].detach()
+        state.cursor.fusion_history = None
+    elif state.cursor.fusion_history is None:
+        state.cursor.fusion_history = projected_step[:, -max_history_frames:].detach()
     else:
-        combined = torch.cat([state.fusion_history, projected_step], dim=1)
-        state.fusion_history = combined[:, -max_history_frames:].detach()
+        combined = torch.cat([state.cursor.fusion_history, projected_step], dim=1)
+        state.cursor.fusion_history = combined[:, -max_history_frames:].detach()
 
 
 def advance_reply_text(
@@ -1289,13 +1454,26 @@ class AmphionLiveThinkerRunner(ModelRunner):
         )
         fusion_suffixes: list[torch.Tensor] = []
         for request_index, unit_data in enumerate(units):
-            assert unit_data.session_state is not None
+            state = unit_data.session_state
+            prefill_plan = unit_data.prefill_plan
+            assert state is not None
             cached_positions = int(forward_batch.extend_prefix_lens_cpu[request_index])
             uncached_positions = int(forward_batch.extend_seq_lens_cpu[request_index])
-            fusion_suffixes.extend(
-                slice_fusion_suffix(
-                    unit_data.session_state, cached_positions, uncached_positions
+            # note (wangzihao): DeltaNet state already folded in the units a cut dropped, so re-prefilling the kept history cannot rebuild it.
+            if (
+                self.spec.is_hybrid_backbone
+                and state.history_cut_count > 0
+                and prefill_plan is not None
+                and uncached_positions > prefill_plan.expected_new_positions
+            ):
+                raise RuntimeError(
+                    "AmphionLive hybrid session lost KV state after a history cut; "
+                    "cannot reconstruct DeltaNet recurrent state"
                 )
+            else:
+                pass
+            fusion_suffixes.extend(
+                slice_fusion_suffix(state, cached_positions, uncached_positions)
             )
         prefill_embeds = torch.cat(fusion_suffixes, dim=0)
         self.last_prefill_input_embeds = prefill_embeds
@@ -1445,7 +1623,7 @@ class AmphionLiveThinkerRunner(ModelRunner):
         for unit in units:
             state = unit.session_state
             assert state is not None
-            history = state.fusion_history
+            history = state.cursor.fusion_history
             missing = self.fusion_history_len - (
                 0 if history is None else history.shape[1]
             )
@@ -1536,8 +1714,8 @@ class AmphionLiveThinkerRunner(ModelRunner):
                 unit.header_embeds = None
             else:
                 pass
-            state.fusion_rows.append(row)
-            state.position_count += 1
+            state.in_flight_fusion_rows.append(row)
+            state.cursor.position_count += 1
             rows.append(row)
         self.backbone_model().set_decode_input_embeds(
             rows[0] if len(rows) == 1 else torch.cat(rows)
@@ -1551,12 +1729,13 @@ class AmphionLiveThinkerRunner(ModelRunner):
         final_token_id: int,
     ) -> None:
         """Apply multi-frame header fallback, yield stop, and next-frame token carry."""
+        cursor = state.cursor
         spec = self.spec
         if not self.header_tail:
             if final_token_id == spec.im_start_token_id:
-                state.in_header = True
-            elif state.in_header and final_token_id == self.header_last_token_id:
-                state.in_header = False
+                cursor.in_header = True
+            elif cursor.in_header and final_token_id == self.header_last_token_id:
+                cursor.in_header = False
                 self.open_new_reply(unit_data, state, force_start=unit_data.force_start)
             else:
                 pass
@@ -1564,18 +1743,18 @@ class AmphionLiveThinkerRunner(ModelRunner):
             pass
 
         if unit_data.yield_fired:
-            state.pending_barge_frames = state.collect_barge_frames(
-                unit_data.frame_index, spec.user_frame_lag, state.active_reply
+            cursor.pending_barge_frames = state.collect_barge_frames(
+                unit_data.frame_index, spec.user_frame_lag, cursor.active_reply
             )
-            if state.active_reply is not None:
-                state.yielded_reply_ids.add(state.active_reply.reply_id)
-                unit_data.reply_id = state.active_reply.reply_id
+            if cursor.active_reply is not None:
+                cursor.yielded_reply_ids.append(cursor.active_reply.reply_id)
+                unit_data.reply_id = cursor.active_reply.reply_id
                 unit_data.reply_finished = True
                 unit_data.reply_done_reason = "yield"
                 unit_data.reply_text = decode_tokens_text(
-                    self.tokenizer, state.active_reply.token_ids
+                    self.tokenizer, cursor.active_reply.token_ids
                 )
-                state.active_reply = None
+                cursor.active_reply = None
                 state.talker_speaking = False
                 state.talker_speaking_reply_id = None
             else:
@@ -1584,11 +1763,11 @@ class AmphionLiveThinkerRunner(ModelRunner):
             pass
 
         if unit_data.yield_fired:
-            state.prev_token_id = spec.pad_token_id
+            cursor.prev_token_id = spec.pad_token_id
         else:
-            state.prev_token_id = final_token_id
-        state.yield_consumed = unit_data.yield_fired
-        state.frame_index += 1
+            cursor.prev_token_id = final_token_id
+        cursor.yield_consumed = unit_data.yield_fired
+        cursor.frame_index += 1
         unit_data.final_frame_token_id = final_token_id
         unit_data.is_unit_done = True
 
@@ -1600,22 +1779,23 @@ class AmphionLiveThinkerRunner(ModelRunner):
         force_start: bool,
     ) -> ActiveReplyState:
         """Close any previous open reply and start a new ActiveReplyState."""
-        if state.active_reply is not None and not state.active_reply.text_finished:
+        cursor = state.cursor
+        if cursor.active_reply is not None and not cursor.active_reply.text_finished:
             unit_data.previous_reply_finished = True
-            unit_data.previous_reply_id = state.active_reply.reply_id
+            unit_data.previous_reply_id = cursor.active_reply.reply_id
             unit_data.previous_reply_done_reason = "next_reply"
             unit_data.previous_reply_text = decode_tokens_text(
-                self.tokenizer, state.active_reply.token_ids
+                self.tokenizer, cursor.active_reply.token_ids
             )
         else:
             pass
-        state.reply_counter += 1
+        cursor.reply_counter += 1
         state.mark_answered()
         new_reply = ActiveReplyState(
-            reply_id=state.reply_counter,
+            reply_id=cursor.reply_counter,
             start_frame=unit_data.frame_index,
         )
-        state.active_reply = new_reply
+        cursor.active_reply = new_reply
         unit_data.reply_id = new_reply.reply_id
         unit_data.reply_started = True
         unit_data.reply_forced = force_start
@@ -1628,6 +1808,7 @@ class AmphionLiveThinkerRunner(ModelRunner):
         sampled_token_id: int,
         yield_prob: float,
     ) -> int:
+        cursor = state.cursor
         spec = self.spec
         frame_index = unit_data.frame_index
         token_id = sampled_token_id
@@ -1647,11 +1828,11 @@ class AmphionLiveThinkerRunner(ModelRunner):
             pass
 
         if (
-            state.active_reply is not None
-            and state.active_reply.text_finished
+            cursor.active_reply is not None
+            and cursor.active_reply.text_finished
             and not state.talker_speaking
         ):
-            state.active_reply = None
+            cursor.active_reply = None
         else:
             pass
         speaking = state.is_reply_speaking()
@@ -1688,29 +1869,29 @@ class AmphionLiveThinkerRunner(ModelRunner):
             pass
 
         if (
-            state.active_reply is not None
-            and not state.active_reply.text_finished
+            cursor.active_reply is not None
+            and not cursor.active_reply.text_finished
             and token_id not in (spec.pad_token_id, spec.tool_open_token_id)
         ):
             if token_id == spec.im_end_token_id:
-                state.active_reply.text_finished = True
-                unit_data.reply_id = state.active_reply.reply_id
+                cursor.active_reply.text_finished = True
+                unit_data.reply_id = cursor.active_reply.reply_id
                 unit_data.reply_finished = True
                 unit_data.reply_done_reason = "eos"
                 unit_data.reply_text = decode_tokens_text(
-                    self.tokenizer, state.active_reply.token_ids
+                    self.tokenizer, cursor.active_reply.token_ids
                 )
                 if not state.talker_speaking:
-                    state.active_reply = None
+                    cursor.active_reply = None
                 else:
                     pass
             else:
-                state.active_reply.speech_pending = False
-                state.active_reply.token_ids.append(token_id)
-                unit_data.reply_id = state.active_reply.reply_id
+                cursor.active_reply.speech_pending = False
+                cursor.active_reply.token_ids.append(token_id)
+                unit_data.reply_id = cursor.active_reply.reply_id
                 unit_data.reply_token_id = token_id
                 delta, full_text = advance_reply_text(
-                    self.tokenizer, state.active_reply
+                    self.tokenizer, cursor.active_reply
                 )
                 unit_data.reply_text_delta = delta
                 unit_data.reply_text = full_text
@@ -1746,8 +1927,8 @@ class AmphionLiveThinkerRunner(ModelRunner):
             unit_data.next_decode_input_token_id = forced_token_id
             return forced_token_id
         else:
-            state.is_open = True
-            state.in_header = True
+            state.cursor.is_open = True
+            state.cursor.in_header = True
             if self.decision_with_word:
                 unit_data.phase = "decision_word"
                 unit_data.next_decode_input_token_id = self.header_tail[-1]
@@ -1766,7 +1947,7 @@ class AmphionLiveThinkerRunner(ModelRunner):
         masked_logits = logits.clone()
         masked_logits[spec.pad_token_id].fill_(float("-inf"))
         first_token_id = int(masked_logits.argmax().item())
-        state.in_header = False
+        state.cursor.in_header = False
         is_tool_only = (
             first_token_id == spec.tool_open_token_id and spec.fused_call_after_reply
         )
@@ -1784,7 +1965,7 @@ class AmphionLiveThinkerRunner(ModelRunner):
                 unit_data.reply_finished = True
                 unit_data.reply_done_reason = "eos"
                 unit_data.reply_text = ""
-                state.active_reply = None
+                state.cursor.active_reply = None
                 self.finalize_frame_transition(unit_data, state, first_token_id)
                 return first_token_id
             elif first_token_id == spec.tool_open_token_id:
@@ -1839,9 +2020,9 @@ class AmphionLiveThinkerRunner(ModelRunner):
                 else:
                     unit_data.tool_calls.append(parsed_call)
                     should_close_tool_message = spec.fused_call_after_reply and (
-                        state.active_reply is None
-                        or bool(state.active_reply.token_ids)
-                        or state.active_reply.text_finished
+                        state.cursor.active_reply is None
+                        or bool(state.cursor.active_reply.token_ids)
+                        or state.cursor.active_reply.text_finished
                     )
                     if should_close_tool_message:
                         unit_data.phase = "tool_close_tail"
@@ -1901,8 +2082,8 @@ class AmphionLiveThinkerRunner(ModelRunner):
                 if (
                     state.decode_preset.start_pad_bias != 0.0
                     and bias_open
-                    and not state.is_open
-                    and not state.in_header
+                    and not state.cursor.is_open
+                    and not state.cursor.in_header
                 ):
                     pad_biases.append(state.decode_preset.start_pad_bias)
                     has_pad_bias = True
@@ -1949,7 +2130,7 @@ class AmphionLiveThinkerRunner(ModelRunner):
             for unit_data in frame_units:
                 state = unit_data.session_state
                 assert state is not None
-                audio_histories.append(state.yield_audio_history)
+                audio_histories.append(state.cursor.yield_audio_history)
                 readouts.append(state.decode_preset.yield_readout)
                 null_penalties.append(state.yield_null_logit_penalty)
             with (
@@ -1976,7 +2157,9 @@ class AmphionLiveThinkerRunner(ModelRunner):
                 state = unit_data.session_state
                 assert state is not None
                 unit_data.yield_head_ms += batch_yield_ms
-                state.yield_audio_history = batched_yield.audio_histories[frame_pos]
+                state.cursor.yield_audio_history = batched_yield.audio_histories[
+                    frame_pos
+                ]
                 sampled_token_ids[row_index] = self.step_frame_phase(
                     unit_data,
                     state,
@@ -2000,7 +2183,7 @@ class AmphionLiveThinkerRunner(ModelRunner):
             elif unit_data.phase == "tool_burst":
                 next_token = self.step_tool_burst_phase(unit_data, state, row_logits)
             else:
-                state.is_open = False
+                state.cursor.is_open = False
                 self.finalize_frame_transition(
                     unit_data, state, self.spec.im_end_token_id
                 )
@@ -2115,8 +2298,18 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
         tokenizer: PreTrainedTokenizerBase,
         context_length: int,
         default_idle_pause: bool,
+        context_window: AmphionLiveContextWindowConfig,
+        rotary_embedding: RotaryEmbedding | None,
         prefill_coalesce_wait_ms: float = DEFAULT_COALESCE_MS,
     ) -> None:
+        if context_window.sliding_window_mode != "off":
+            assert (
+                rotary_embedding is not None
+                and rotary_embedding.is_neox_style
+                and rotary_embedding.position_start == 0
+            ), "a history cut re-encodes cached keys with Neox RoPE"
+        else:
+            pass
         self.model = model
         self.heads = heads
         self.spec = spec
@@ -2124,6 +2317,8 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
         self.tokenizer = tokenizer
         self.context_length = context_length
         self.default_idle_pause = default_idle_pause
+        self.context_window = context_window
+        self.rotary_embedding = rotary_embedding
         self.prefill_coalesce_wait_ms = max(0.0, float(prefill_coalesce_wait_ms))
         self.scheduler: OmniScheduler | None = None
         self.fusion_history_len: int = max(0, spec.fusion_window_frames - 1)
@@ -2143,7 +2338,7 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
             active_sessions = sum(
                 1
                 for session_state in self.states.values()
-                if not session_state.is_idle_paused
+                if not session_state.cursor.is_idle_paused
             )
             self.scheduler.prefill_coalesce_requests = (
                 active_sessions if active_sessions > 1 else 0
@@ -2229,10 +2424,21 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
         )
         max_tool_tokens = max(
             1,
-            parse_optional_int(
-                decode_overrides, "max_tool_tokens", DEFAULT_MAX_TOOL_TOKENS
-            ),
+            parse_optional_int(decode_overrides, "max_tool_tokens", MAX_TOOL_TOKENS),
         )
+        if self.context_window.sliding_window_mode == "off":
+            pass
+        elif max_tool_tokens > MAX_TOOL_TOKENS:
+            raise ValueError(
+                f"max_tool_tokens must be at most {MAX_TOOL_TOKENS}, the burst the KV pool reserves"
+            )
+        elif len(system_ids) >= self.context_window.window_low_tokens:
+            raise ValueError(
+                f"the {len(system_ids)}-token system prompt leaves no history in a "
+                f"{self.context_window.window_low_tokens}-token window"
+            )
+        else:
+            pass
         voice_rms_threshold = parse_optional_float(
             decode_overrides, "voice_rms", DEFAULT_VOICE_RMS_THRESHOLD
         )
@@ -2259,7 +2465,7 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
             mode=mode,
             decode_preset=decode_preset,
             system_ids=system_ids,
-            prev_token_id=self.spec.pad_token_id,
+            cursor=TurnCursorState(prev_token_id=self.spec.pad_token_id),
             idle_pause=idle_pause,
             replay_barge_in=replay_barge_in,
             replay_max_frames=replay_max_frames,
@@ -2285,6 +2491,122 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
         self.states.pop(session_identity, None)
         self.sync_coalesce_target()
 
+    def on_abort(self, session_identity: SessionIdentity, unit: SessionUnit) -> None:
+        """Restore the state from before the aborted unit, whose positions the native session dropped."""
+        state = self.states[session_identity]
+        if unit.chunk is state.opening_chunk:
+            state.opening_chunk = None
+        else:
+            pass
+        state.restore_unit_rollback()
+        self.sync_coalesce_target()
+
+    def plan_history_cut(
+        self,
+        session_identity: SessionIdentity,
+        request_data: SGLangARRequestData,
+        history_length: int,
+        history_capacity: int,
+    ) -> HistoryCut | None:
+        """Past the high watermark, drop the oldest whole frame units until the low one."""
+        window = self.context_window
+        if window.sliding_window_mode == "off":
+            return None
+        else:
+            pass
+        state = self.states[session_identity]
+        next_prompt_end = history_length + len(request_data.req.origin_input_ids)
+        if (
+            next_prompt_end <= window.window_high_tokens
+            and history_length <= history_capacity
+        ):
+            return None
+        else:
+            pass
+        # note (wangzihao): The newest unit still needs its last sampled token carried into this prompt.
+        dropped_unit_count = 0
+        dropped_positions = 0
+        while dropped_unit_count < len(state.unit_starts) - 1 and (
+            next_prompt_end - dropped_positions > window.window_low_tokens
+            or history_length - dropped_positions > history_capacity
+        ):
+            dropped_unit_count += 1
+            dropped_positions = (
+                state.unit_starts[dropped_unit_count] - state.unit_starts[0]
+            )
+        if (
+            history_length - dropped_positions > history_capacity
+            or next_prompt_end - dropped_positions > window.window_high_tokens
+        ):
+            raise ContextExhaustedError(
+                f"{ContextExhaustedError.CODE}: AmphionLive Thinker session keeps "
+                f"{next_prompt_end - dropped_positions} positions after dropping every "
+                "unit but the newest, past the high watermark "
+                f"{window.window_high_tokens} or the history capacity "
+                f"{history_capacity}; start a new session"
+            )
+        else:
+            return HistoryCut(
+                ((state.unit_starts[0], state.unit_starts[dropped_unit_count]),)
+            )
+
+    def on_history_cut(
+        self, session_identity: SessionIdentity, cut: HistoryCut
+    ) -> None:
+        state = self.states[session_identity]
+        [(cut_start, cut_end)] = cut.ranges
+        assert (
+            cut_start == state.unit_starts[0]
+        ), f"history cut {cut.ranges} does not start at the first frame unit"
+        dropped_unit_count = state.unit_starts.index(cut_end)
+        state.completed_unit_fusion_rows = state.completed_unit_fusion_rows[
+            dropped_unit_count:
+        ]
+        state.unit_starts = [
+            unit_start - cut.length
+            for unit_start in state.unit_starts[dropped_unit_count:]
+        ]
+        state.cursor.position_count -= cut.length
+        if state.unit_rollback is not None:
+            state.unit_rollback.position_count -= cut.length
+        else:
+            pass
+        state.history_cut_count += 1
+
+    def check_retained_kv_state(
+        self,
+        session_identity: SessionIdentity,
+        *,
+        history_cut: HistoryCut | None,
+        has_retained_kv: bool,
+    ) -> None:
+        # note (wangzihao): DeltaNet needs the entire prefix to rebuild lost recurrent state, including tokens this unit would drop.
+        if (
+            self.spec.is_hybrid_backbone
+            and not has_retained_kv
+            and (
+                history_cut is not None
+                or self.states[session_identity].history_cut_count > 0
+            )
+        ):
+            raise ContextExhaustedError(
+                f"{ContextExhaustedError.CODE}: AmphionLive hybrid session lost KV state "
+                "and cannot reconstruct DeltaNet across a history cut. Start a new session."
+            )
+        else:
+            pass
+
+    def shift_key_positions(
+        self, keys: torch.Tensor, distances: torch.Tensor
+    ) -> torch.Tensor:
+        """Rotate only the Neox prefix of each key."""
+        return self.key_position_shifter()(keys, distances)
+
+    def key_position_shifter(self) -> NeoxKeyPositionShifter:
+        rotary_embedding = self.rotary_embedding
+        assert rotary_embedding is not None
+        return NeoxKeyPositionShifter(rotary_embedding.cos_sin_cache)
+
     def control(self, session_identity: SessionIdentity, event: TimedChunk) -> None:
         """Apply session control events such as Stage 2 Talker speaking transitions."""
         state = self.states.get(session_identity)
@@ -2308,11 +2630,58 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
         else:
             pass
 
+    def check_frame_capacity(
+        self, state: AmphionLiveSessionState, *, additional_insert_tokens: int = 0
+    ) -> tuple[int, int]:
+        """Reserve the next frame and its decode burst before queuing an insert or building the unit."""
+        cursor = state.cursor
+        window = self.context_window
+        windowed = window.sliding_window_mode == "basic"
+        retained_positions = cursor.position_count
+        if windowed and state.unit_starts:
+            # note (wangzihao): Even the deepest cut retains the newest completed unit and system prompt.
+            retained_positions -= state.unit_starts[-1] - len(state.system_ids)
+        else:
+            pass
+        system_tokens = len(state.system_ids) if cursor.position_count == 0 else 0
+        replay_tokens = sum(rows.shape[1] for rows in cursor.pending_replay_users or [])
+        insert_tokens = (
+            sum(len(ids) for ids in cursor.pending_inserts) + additional_insert_tokens
+        )
+        new_positions = system_tokens + replay_tokens + insert_tokens + 1
+        burst_tokens = max_burst_tokens(
+            len(self.layout.header_ids), state.max_tool_tokens
+        )
+        prompt_end = retained_positions + new_positions
+        exceeds_context = prompt_end + burst_tokens > self.context_length
+        exceeds_window = windowed and prompt_end > window.window_high_tokens
+        if additional_insert_tokens and (
+            exceeds_context
+            or exceeds_window
+            or (windowed and insert_tokens > MAX_PENDING_INSERT_TOKENS)
+        ):
+            raise ValueError(
+                f"queued inserts hold {insert_tokens} tokens, over the limit for one frame"
+            )
+        elif exceeds_context:
+            raise ContextExhaustedError(
+                f"{ContextExhaustedError.CODE}: AmphionLive Thinker needs "
+                f"{prompt_end + burst_tokens} positions, past the context limit {self.context_length}"
+            )
+        elif exceeds_window:
+            raise ContextExhaustedError(
+                f"{ContextExhaustedError.CODE}: AmphionLive Thinker keeps {prompt_end} positions "
+                f"after its deepest cut, past the high watermark {window.window_high_tokens}"
+            )
+        else:
+            return new_positions, burst_tokens
+
     def queue_insert_if_present(
         self,
         state: AmphionLiveSessionState,
         payload_mapping: Mapping[str, object],
     ) -> None:
+        cursor = state.cursor
         raw_insert = payload_mapping.get("insert")
         if raw_insert is None:
             return
@@ -2324,19 +2693,21 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
             if not isinstance(raw_role, str) or not isinstance(raw_text, str):
                 raise ValueError("insert payload requires string role and text fields")
             else:
-                state.pending_inserts.append(
-                    self.layout.message_token_ids(raw_role, raw_text)
+                message_ids = self.layout.message_token_ids(raw_role, raw_text)
+                self.check_frame_capacity(
+                    state, additional_insert_tokens=len(message_ids)
                 )
+                cursor.pending_inserts.append(message_ids)
                 if (
                     raw_role == "tool"
                     and state.force_result_frames > 0
                     and raw_text.startswith(("result done", "result failed"))
                 ):
-                    state.result_wait_frames = 0
+                    cursor.result_wait_frames = 0
                 else:
                     pass
-                state.is_idle_paused = False
-                state.quiet_frames_since_reply = 0
+                cursor.is_idle_paused = False
+                cursor.quiet_frames_since_reply = 0
                 self.sync_coalesce_target()
 
     def extract_payload_mapping(self, payload: StagePayload) -> Mapping[str, object]:
@@ -2422,24 +2793,30 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
         else:
             state = request_data.session_state
             assert state is not None
-        # An existing turn can still emit audio or be cut on this frame.
+        # note (wangzihao): An existing turn can still emit audio or be interrupted on this frame.
         if (
             request_data.unit_eos
             or request_data.yield_fired
-            or state.active_reply is not None
+            or state.cursor.active_reply is not None
             or state.talker_speaking
             or self.spec.speech_delay_frames < 1
             or self.spec.header_frames != 0
         ):
             return None
         else:
-            return self.result(session_identity, request_data)
+            # note (wangzihao): Aborting the remaining decode must not repeat an opening already sent to the client.
+            payload = self.build_result_payload(state, request_data)
+            if state.unit_rollback is not None:
+                state.unit_rollback.deferred_opening = state.cursor.deferred_opening
+            else:
+                pass
+            return payload
 
     def finish_continuation(self, request_data: SGLangARRequestData) -> None:
         assert isinstance(request_data, AmphionLiveUnitRequestData)
         state = request_data.session_state
-        assert state is not None and state.deferred_opening is None
-        state.deferred_opening = DeferredOpening(
+        assert state is not None and state.cursor.deferred_opening is None
+        state.cursor.deferred_opening = DeferredOpening(
             reply_id=request_data.reply_id,
             forced=request_data.reply_forced,
             first_token_id=request_data.reply_token_id,
@@ -2449,15 +2826,16 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
             tool_calls=request_data.tool_calls,
             tool_call_error=request_data.tool_call_error,
         )
+        state.commit_in_flight_unit()
 
     def include_deferred_opening(
         self, state: AmphionLiveSessionState, frame: ThinkerFramePayload
     ) -> ThinkerFramePayload:
-        opening = state.deferred_opening
+        opening = state.cursor.deferred_opening
         if opening is None:
             return frame
         else:
-            state.deferred_opening = None
+            state.cursor.deferred_opening = None
         if opening.tool_call_error is not None:
             raise ValueError(opening.tool_call_error)
         else:
@@ -2511,38 +2889,18 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
         else:
             pass
         is_listening, _ = self.extract_vad_flags(state, payload_mapping)
-        can_pause = (
-            state.idle_pause
-            and state.deferred_opening is None
-            and state.active_reply is None
-            and not state.is_open
-            and not state.in_header
-            and not state.pending_inserts
-            and not state.yield_consumed
-            and state.pending_replay_users is None
-        )
-        previous_paused = state.is_idle_paused
-        if can_pause:
-            if is_listening:
-                state.is_idle_paused = False
-                state.quiet_frames_since_reply = 0
-                preparation = ARSessionPreparation()
+        if (
+            state.is_quiet_frame(is_listening)
+            and state.cursor.quiet_frames_since_reply >= IDLE_PAUSE_QUIET_FRAMES
+        ):
+            if not state.cursor.is_idle_paused:
+                state.cursor.is_idle_paused = True
+                self.sync_coalesce_target()
             else:
-                state.quiet_frames_since_reply += 1
-                if state.quiet_frames_since_reply > IDLE_PAUSE_QUIET_FRAMES:
-                    state.is_idle_paused = True
-                    preparation = ARSessionPreparation(bypass_generation=True)
-                else:
-                    preparation = ARSessionPreparation()
+                pass
+            return ARSessionPreparation(bypass_generation=True)
         else:
-            state.is_idle_paused = False
-            state.quiet_frames_since_reply = 0
-            preparation = ARSessionPreparation()
-        if state.is_idle_paused != previous_paused:
-            self.sync_coalesce_target()
-        else:
-            pass
-        return preparation
+            return ARSessionPreparation()
 
     def complete_without_generation(
         self,
@@ -2551,17 +2909,18 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
         payload: StagePayload,
     ) -> StagePayload:
         state = self.states[session_identity]
+        cursor = state.cursor
         payload_mapping = self.extract_payload_mapping(payload)
         micro_timings = self.extract_micro_timings(payload_mapping)
         eos = parse_optional_bool(payload_mapping, "eos", bool(chunk.eos))
         frame_index = (
-            state.frame_index
+            cursor.frame_index
             if eos and payload_mapping.get("encoder_frame") is None
-            else parse_optional_int(payload_mapping, "frame_index", state.frame_index)
+            else parse_optional_int(payload_mapping, "frame_index", cursor.frame_index)
         )
-        if eos and state.active_reply is not None:
-            closed_reply = state.active_reply
-            state.active_reply = None
+        if eos and cursor.active_reply is not None:
+            closed_reply = cursor.active_reply
+            cursor.active_reply = None
             frame = self.empty_frame_output(
                 state,
                 frame_index=frame_index,
@@ -2577,21 +2936,19 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
                 eos and payload_mapping.get("encoder_frame") is None
             )
             if (
-                state.is_idle_paused
+                cursor.is_idle_paused
                 and payload_mapping.get("encoder_frame") is not None
             ):
-                is_listening, is_talking_over = self.extract_vad_flags(
-                    state, payload_mapping
+                state.append_vad_block(
+                    *self.extract_vad_flags(state, payload_mapping),
+                    self.spec.user_frame_lag,
                 )
-                state.block_listening.append(is_listening)
-                state.block_talking_over.append(is_talking_over)
-                state.frame_index += 1
+                cursor.frame_index += 1
             elif has_audio_block and payload_mapping.get("encoder_frame") is None:
-                is_listening, is_talking_over = self.extract_vad_flags(
-                    state, payload_mapping
+                state.append_vad_block(
+                    *self.extract_vad_flags(state, payload_mapping),
+                    self.spec.user_frame_lag,
                 )
-                state.block_listening.append(is_listening)
-                state.block_talking_over.append(is_talking_over)
             else:
                 pass
             frame = self.empty_frame_output(
@@ -2635,21 +2992,25 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
     ) -> AmphionLiveUnitRequestData:
         unit_start_time = time.perf_counter()
         state = self.states[session_identity]
+        cursor = state.cursor
+        assert (
+            state.unit_rollback is None and not state.in_flight_fusion_rows
+        ), "the previous unit must finish before build"
         if chunk is state.opening_chunk:
             opening_ids = [self.placeholder_token_id] * len(state.system_ids)
             if len(opening_ids) >= self.context_length:
                 raise ValueError("AmphionLive system prefix exceeds context length")
             else:
                 pass
-            rows = fuse_system_prefix(
+            state.record_unit_rollback()
+            state.pinned_fusion_rows = fuse_system_prefix(
                 self.model.get_input_embeddings(),
                 self.heads,
                 state.system_ids,
                 state,
                 self.fusion_history_len,
-            )
-            state.fusion_rows.append(rows)
-            state.position_count = len(opening_ids)
+            ).detach()
+            cursor.position_count = len(opening_ids)
             state.opening_chunk = None
             return AmphionLiveUnitRequestData(
                 req=self.make_request(payload, opening_ids, 1),
@@ -2665,32 +3026,15 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
             pass
         spec = self.spec
         payload_mapping = self.extract_payload_mapping(payload)
-        needs_system_prefill = state.position_count == 0
+        needs_system_prefill = cursor.position_count == 0
         system_ids = list(state.system_ids) if needs_system_prefill else []
-        replay_users = state.pending_replay_users
-        replay_length = (
-            sum(int(tensor.shape[1]) for tensor in replay_users)
-            if replay_users is not None
-            else 0
-        )
+        replay_users = cursor.pending_replay_users
+        new_position_count, burst_tokens = self.check_frame_capacity(state)
         insert_ids = [
             token_id
-            for message_ids in state.pending_inserts
+            for message_ids in cursor.pending_inserts
             for token_id in message_ids
         ]
-
-        new_position_count = len(system_ids) + replay_length + len(insert_ids) + 1
-        max_burst_tokens = len(self.layout.header_ids) + state.max_tool_tokens + 4
-        if (
-            state.position_count + new_position_count + max_burst_tokens
-            > self.context_length
-        ):
-            raise ValueError(
-                "AmphionLive Thinker session reached context limit "
-                f"{self.context_length}"
-            )
-        else:
-            pass
         raw_talker_speaking = payload_mapping.get("talker_speaking")
         if isinstance(raw_talker_speaking, bool):
             raw_talker_reply_id = payload_mapping.get("talker_speaking_reply_id")
@@ -2705,30 +3049,39 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
             pass
         raw_frame = payload_mapping.get("encoder_frame")
         assert isinstance(raw_frame, torch.Tensor)
+        state.record_unit_rollback()
         is_listening, is_talking_over = self.extract_vad_flags(state, payload_mapping)
-        state.block_listening.append(is_listening)
-        state.block_talking_over.append(is_talking_over)
-
-        state.pending_replay_users = None
-        state.pending_inserts.clear()
-
-        token_in = state.prev_token_id
-        consumed = state.yield_consumed
-        if token_in == spec.im_start_token_id:
-            state.is_open = True
+        cursor.quiet_frames_since_reply = (
+            cursor.quiet_frames_since_reply + 1
+            if state.is_quiet_frame(is_listening)
+            else 0
+        )
+        if cursor.is_idle_paused:
+            cursor.is_idle_paused = False
+            self.sync_coalesce_target()
         else:
             pass
-        is_closed_slot = (not (state.is_open or consumed)) or (
+        state.append_vad_block(is_listening, is_talking_over, self.spec.user_frame_lag)
+        cursor.pending_replay_users = None
+        cursor.pending_inserts = []
+
+        token_in = cursor.prev_token_id
+        consumed = cursor.yield_consumed
+        if token_in == spec.im_start_token_id:
+            cursor.is_open = True
+        else:
+            pass
+        is_closed_slot = (not (cursor.is_open or consumed)) or (
             token_in == spec.pad_token_id and not consumed
         )
         if token_in == spec.im_end_token_id or consumed:
-            state.is_open = False
+            cursor.is_open = False
         else:
             pass
-        pending_barge_frames = state.pending_barge_frames
-        state.pending_barge_frames = None
+        pending_barge_frames = cursor.pending_barge_frames
+        cursor.pending_barge_frames = None
 
-        if state.position_count == 0:
+        if needs_system_prefill:
             opening_token_ids = [self.placeholder_token_id] * new_position_count
         else:
             opening_token_ids = [self.placeholder_token_id] * (new_position_count - 1)
@@ -2745,18 +3098,18 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
             expected_new_positions=new_position_count,
         )
 
-        sglang_req = self.make_request(payload, opening_token_ids, max_burst_tokens)
+        sglang_req = self.make_request(payload, opening_token_ids, burst_tokens)
         unit_eos = parse_optional_bool(payload_mapping, "eos", bool(chunk.eos))
         return AmphionLiveUnitRequestData(
             req=sglang_req,
             input_ids=torch.tensor(opening_token_ids, dtype=torch.long),
-            max_new_tokens=max_burst_tokens,
+            max_new_tokens=burst_tokens,
             input_embeds_are_projected=True,
             stage_payload=payload,
             session_state=state,
             prefill_plan=prefill_plan,
             encoder_frame=raw_frame.reshape(-1),
-            frame_index=state.frame_index,
+            frame_index=cursor.frame_index,
             is_closed_slot=is_closed_slot,
             yield_consumed=consumed,
             unit_eos=unit_eos,
@@ -2770,12 +3123,20 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
         request_data: SGLangARRequestData,
     ) -> StagePayload:
         assert isinstance(request_data, AmphionLiveUnitRequestData)
+        state = request_data.session_state
+        assert state is not None
+        state.commit_in_flight_unit()
+        return self.build_result_payload(state, request_data)
+
+    def build_result_payload(
+        self,
+        state: AmphionLiveSessionState,
+        request_data: AmphionLiveUnitRequestData,
+    ) -> StagePayload:
         if request_data.tool_call_error is not None:
             raise ValueError(request_data.tool_call_error)
         else:
             pass
-        state = request_data.session_state
-        assert state is not None
         payload = request_data.stage_payload
         assert payload is not None
 
@@ -2784,9 +3145,9 @@ class AmphionLiveThinkerAdapter(ARSessionAdapter):
             return payload
         else:
             pass
-        if request_data.unit_eos and state.active_reply is not None:
-            closed_reply = state.active_reply
-            state.active_reply = None
+        if request_data.unit_eos and state.cursor.active_reply is not None:
+            closed_reply = state.cursor.active_reply
+            state.cursor.active_reply = None
             request_data.reply_id = closed_reply.reply_id
             request_data.reply_finished = True
             request_data.reply_done_reason = "session_end"
@@ -2867,6 +3228,20 @@ def build_hybrid_decode_cuda_graph_bs(max_batch_size: int) -> list[int]:
     return buckets
 
 
+def check_context_window_kv_cache(
+    kv_cache: LayerKVCache, *, pool_tokens: int, required_pool_tokens: int
+) -> None:
+    check_history_cut_kv_cache(kv_cache)
+    if pool_tokens < required_pool_tokens:
+        raise ValueError(
+            f"the thinker KV pool holds {pool_tokens} slots, fewer than the "
+            f"{required_pool_tokens} its windowed sessions need; raise the thinker "
+            "memory fraction, lower max_sessions, or narrow the window"
+        )
+    else:
+        pass
+
+
 class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
     """Build the SGLang-Omni Stage 1 Thinker scheduler for Qwen3.5 9B and Qwen3 4B/1.7B."""
 
@@ -2890,6 +3265,7 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
         quantization: str | None = None,
         enable_prefill_cuda_graph: bool = True,
         prefill_coalesce_wait_ms: float = DEFAULT_COALESCE_MS,
+        context_window: AmphionLiveContextWindowConfig,
     ) -> None:
         self.spec = spec
         self.max_open_sessions = max(1, int(max_open_sessions))
@@ -2897,22 +3273,41 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
         self.quantization = quantization
         self.enable_prefill_cuda_graph = bool(enable_prefill_cuda_graph)
         self.prefill_coalesce_wait_ms = max(0.0, float(prefill_coalesce_wait_ms))
+        self.context_window = context_window
         if spec.is_hybrid_backbone:
             self.model_arch_override = AMPHIONLIVE_QWEN35_ARCH
         else:
             self.model_arch_override = AMPHIONLIVE_QWEN3_ARCH
 
+    def required_kv_pool_tokens(self) -> int:
+        """KV slots for max_open_sessions windowed sessions at their high watermark, each with a whole burst in flight."""
+        window = self.context_window
+        session_peak_tokens = (
+            window.window_high_tokens
+            + max_burst_tokens(len(self.layout.header_ids), MAX_TOOL_TOKENS)
+            + PER_SESSION_UNIT_HEADROOM_TOKENS
+        )
+        if session_peak_tokens > self.context_length:
+            raise ValueError(
+                f"window.window_high_tokens {window.window_high_tokens} plus a "
+                f"{session_peak_tokens - window.window_high_tokens}"
+                f"-token unit burst exceed the {self.context_length}-token thinker context"
+            )
+        else:
+            return (
+                self.max_open_sessions * session_peak_tokens + KV_POOL_HEADROOM_TOKENS
+            )
+
     def generation_defaults(
         self, *, dtype: str
     ) -> dict[str, str | int | float | bool | list[int]]:
-        # Budget 4096 KV positions (~5.4 min at 12.5 Hz) per concurrent slot at full
-        # max_sessions occupancy to preserve VRAM for colocated Perception + Talker,
-        # while allowing single/low-concurrency sessions to burst up to context_length (16K).
-        # Operators can override via server_args_overrides["max_total_tokens"].
-        # Full-concurrency default budgets ~5.4 min per session (4096 frames * 80 ms)
-        # without eviction; sliding-window KV eviction and long-session reopen are
-        # tracked for a follow-up PR.
-        kv_token_budget = max(self.context_length, self.max_open_sessions * 4096)
+        if self.context_window.sliding_window_mode == "off":
+            kv_token_budget = max(
+                self.context_length,
+                self.max_open_sessions * UNWINDOWED_SESSION_KV_TOKENS,
+            )
+        else:
+            kv_token_budget = max(self.context_length, self.required_kv_pool_tokens())
         max_running_requests = self.max_open_sessions + EXTRA_REQUEST_SLOTS
         use_hybrid_decode_graph = (
             self.enable_prefill_cuda_graph and self.spec.is_hybrid_backbone
@@ -2967,6 +3362,19 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
             server_args=server_args,
             allowed_prefill_backends=self.allowed_prefill_cuda_graph_backends(),
         )
+        configured_kv_tokens = resolved_view(server_args).max_total_tokens
+        if (
+            self.context_window.sliding_window_mode != "off"
+            and configured_kv_tokens is not None
+            and configured_kv_tokens < self.required_kv_pool_tokens()
+        ):
+            raise ValueError(
+                f"max_total_tokens {configured_kv_tokens} holds fewer than the "
+                f"{self.required_kv_pool_tokens()} KV slots {self.max_open_sessions} "
+                "windowed sessions need; raise it, lower max_sessions, or narrow the window"
+            )
+        else:
+            pass
 
     def setup_model(
         self,
@@ -3041,6 +3449,34 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
             pass
         device = model.get_input_embeddings().weight.device
         self.heads = DuplexHeads.from_spec(self.spec, device=device)
+        if self.context_window.sliding_window_mode == "off":
+            rotary_embedding = None
+        else:
+            rotary_embeddings = [
+                module
+                for module in model.modules()
+                if isinstance(module, RotaryEmbedding)
+            ]
+            if not rotary_embeddings:
+                raise ValueError("AmphionLive history cuts require Neox RoPE")
+            else:
+                rotary_embedding = rotary_embeddings[0]
+            cache = rotary_embedding.cos_sin_cache
+            for rotary in rotary_embeddings:
+                if (
+                    not rotary.is_neox_style
+                    or rotary.position_start != 0
+                    or rotary.rotary_dim != cache.shape[1]
+                    or (
+                        rotary.cos_sin_cache is not cache
+                        and not torch.equal(rotary.cos_sin_cache, cache)
+                    )
+                ):
+                    raise ValueError(
+                        "AmphionLive history cuts require the same zero-offset Neox RoPE cache on every layer"
+                    )
+                else:
+                    pass
         self.adapter = AmphionLiveThinkerAdapter(
             model,
             self.heads,
@@ -3049,6 +3485,8 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
             tokenizer=self.tokenizer,
             context_length=self.context_length,
             default_idle_pause=self.idle_pause,
+            context_window=self.context_window,
+            rotary_embedding=rotary_embedding,
             prefill_coalesce_wait_ms=self.prefill_coalesce_wait_ms,
         )
         return None, None
@@ -3072,12 +3510,21 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
         self.adapter.bind_scheduler(scheduler)
         if scheduler.server_args.skip_server_warmup:
             return
+        elif not resolved_view(scheduler.server_args).disable_cuda_graph:
+            self.runner.capture_header_fusion()
         else:
-            if not resolved_view(scheduler.server_args).disable_cuda_graph:
-                self.runner.capture_header_fusion()
-            else:
+            pass
+        self.warm_up_sessions(scheduler)
+        if self.context_window.sliding_window_mode == "off":
+            pass
+        else:
+            assert scheduler.session_bridge is not None
+            if scheduler.session_bridge.warmup_history_cut():
                 pass
-            self.warm_up_sessions(scheduler)
+            else:
+                logger.info(
+                    "History cuts move the retained KV with the eager PyTorch path"
+                )
 
     @torch.inference_mode()
     def warm_up_sessions(self, scheduler: OmniScheduler) -> None:
@@ -3138,8 +3585,9 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
                         if sequence >= 2:
                             # Two short replays exercise both cache alignments of the hybrid prefill kernels.
                             state = self.adapter.states[identity]
-                            state.pending_replay_users = [
-                                embedding for _, embedding, _ in state.recent_users
+                            state.cursor.pending_replay_users = [
+                                embedding
+                                for _, embedding, _ in state.cursor.recent_users
                             ]
                         else:
                             pass
@@ -3198,6 +3646,14 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
         server_args: ServerArgs,
         model_config: ModelConfig,
     ) -> tuple[OmniScheduler, AmphionLiveThinkerRunner]:
+        if self.context_window.sliding_window_mode != "off":
+            check_context_window_kv_cache(
+                attention_kv_cache(token_to_kv_pool_allocator.get_kvcache()),
+                pool_tokens=token_to_kv_pool_allocator.size,
+                required_pool_tokens=self.required_kv_pool_tokens(),
+            )
+        else:
+            pass
         hidden_output_proc = SGLangOutputProcessor(capture_hidden=True)
         return super().build_runtime(
             model_worker=model_worker,
@@ -3224,10 +3680,23 @@ def create_thinker_scheduler(
     prefill_coalesce_wait_ms: float = DEFAULT_COALESCE_MS,
     server_args_overrides: dict[str, EngineOverrideValue] | None = None,
     total_gpu_memory_fraction: float | None = None,
+    sliding_window_mode: Literal["basic", "off"] | None = None,
+    window_high_tokens: int | None = None,
+    window_low_tokens: int | None = None,
 ) -> OmniScheduler:
-    """Create the SGLang-Omni Stage 1 Thinker scheduler for an exported AmphionLive model."""
+    """Create the SGLang-Omni Stage 1 Thinker scheduler for an exported AmphionLive model; omitted window fields take the backbone's defaults."""
     resolved_device = resolve_concrete_device(device, gpu_id)
     spec = AmphionLiveSpec.from_model_dir(model_path)
+    window_type = (
+        AmphionLiveContextWindowConfig
+        if spec.is_hybrid_backbone
+        else AmphionLiveDenseContextWindowConfig
+    )
+    window_options = {
+        "sliding_window_mode": sliding_window_mode,
+        "window_high_tokens": window_high_tokens,
+        "window_low_tokens": window_low_tokens,
+    }
     builder = AmphionLiveThinkerEngineBuilder(
         spec,
         max_open_sessions=max_open_sessions,
@@ -3235,6 +3704,9 @@ def create_thinker_scheduler(
         quantization=quantization,
         enable_prefill_cuda_graph=enable_prefill_cuda_graph,
         prefill_coalesce_wait_ms=prefill_coalesce_wait_ms,
+        context_window=window_type.model_validate(
+            {name: value for name, value in window_options.items() if value is not None}
+        ),
     )
     return builder.build(
         model_path,
@@ -3260,6 +3732,7 @@ __all__ = [
     "DUPLEX_HEAD_WEIGHT_PREFIXES",
     "ParsedToolCall",
     "PendingPrefillFusionPlan",
+    "TurnCursorState",
     "build_prefill_token_buckets",
     "checked_tool_call",
     "create_thinker_scheduler",

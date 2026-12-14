@@ -99,12 +99,16 @@ Pipeline settings can be set in YAML or overridden on the `sgl-omni serve` comma
 | `output_sample_rate_hz` | `48000` | Talker output sample rate (`48000` for `native_dots`, `24000` for `flash_tts`). |
 | `enable_cuda_graph` | `true` | Enables 1-token hybrid decode CUDA graphs on 9B, dense prefill CUDA graphs on 4B/1.7B, and compiled DiT CUDA graphs in the Talker. |
 | `stages.<stage>.gpu` | `0` | Per-stage GPU placement; set `stages.talker.gpu: 1` to split Talker onto a dedicated GPU. |
+| `window.sliding_window_mode` | `basic` | `basic` removes older frame units to make room for new input. `off` keeps the full history until the context limit. |
+| `window.window_high_tokens` | `12288` (9B), `4096` (4B/1.7B) | The Thinker cuts history if adding the next frame would exceed this limit. |
+| `window.window_low_tokens` | `8192` (9B), `2560` (4B/1.7B) | Target after a cut. Keeping the system prompt and newest completed unit whole can leave more tokens. |
 
 ## Known limitations
 
 - **Realtime-only endpoint.** `sgl-omni serve --enable-realtime` exposes `/v1/realtime` only; `/v1/chat/completions` and `/v1/audio/speech` are not supported, and `/ws/amphionlive` requires manual app wiring via `mount_amphion_ws` or `create_amphion_ws_app`.
 - **Exported bundle layout.** The pipeline expects a verified export bundle containing `amphionlive.json` and `duplex_heads.safetensors` produced by `scripts/export_amphionlive.py`.
-- **Session length and KV budget.** By default the Thinker allocates `max(16384, max_sessions * 4096)` KV positions (~5.4 minutes per concurrent call at full `max_sessions` occupancy at 12.5 Hz, and up to ~21.8 minutes for a single session) to preserve GPU memory for colocated Perception and Talker stages. Increase `--thinker.engine.max_total_tokens` for longer full-occupancy calls; sliding-window / session continuation for unbounded calls is planned in a follow-up PR.
+- **Session length and KV budget.** Startup checks that the Thinker KV pool can hold `max_sessions` at their window ceilings with room for reply bursts. A unit that cannot fit even after dropping all eligible history raises `ContextExhaustedError` (`context_exhausted`). On 9B Hybrid, a session that loses its KV after an abort cannot rebuild recurrent state if history has been cut or the next unit requires a cut. Start a new session in either case. With `window.sliding_window_mode: off`, calls keep full history within the context limit and share a default KV budget of `max(16384, max_sessions * 4096)` tokens.
+- **KV precision.** On Hopper and Blackwell (SM90+) GPUs, `--thinker.engine.kv_cache_dtype fp8_e4m3` or `fp8_e5m2` halves the memory needed for Thinker KV values. Keep BF16 KV on A100 (SM80).
 - **Vocoder tail.** At the end of a reply, the Talker releases the vocoder slot without flushing its tail to match the frame alignment of the AmphionLive reference decoder.
 - **CUDA backend.** The SGLang-backed Thinker CUDA graphs and compiled Dots.TTS Talker target Linux with NVIDIA CUDA GPUs.
 
@@ -112,7 +116,7 @@ Pipeline settings can be set in YAML or overridden on the `sgl-omni serve` comma
 
 On one NVIDIA A800-80GB, 9B met all 80 ms realtime SLOs at **N=1**. Full-Duplex-Bench v1.5 replay recorded 35 late units out of 5,176 (0.68% unit miss rate, target ≤1%) in 32 sequential sessions, with no session failures, admission denials, in-session rejections or input pacing violations. `max_sessions` sets the admission and KV capacity limits.
 
-The table uses `ode_steps=10` and CUDA graphs on one NVIDIA A100-80GB, except for the reported 9B peak VRAM on the A800. A separate A800 smoke test with the `user_interruption/3` clean and overlap sessions peaked at 42.84 GiB (43,869 MiB sampled every 250 ms). See `docs/design/amphionlive_1_0.md` for per-subset Full-Duplex-Bench v1.0 and v1.5 parity tables.
+The table uses `ode_steps=10` and CUDA graphs on one NVIDIA A100-80GB, except for the reported 9B peak VRAM on the A800 (measured prior to the `basic` sliding-window KV reservation, i.e., comparable to `window.sliding_window_mode: off`). A separate A800 smoke test with the `user_interruption/3` clean and overlap sessions peaked at 42.84 GiB (43,869 MiB sampled every 250 ms). See `docs/design/amphionlive_1_0.md` for per-subset Full-Duplex-Bench v1.0 and v1.5 parity tables.
 
 | Model | `first_audio` p50 (N=1) | `frame_ms` p50 (N=1) | `audio_rtf` p50 (N=1) | `frame_ms` p50 (N=2) | `c200` (N=2) | Peak VRAM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

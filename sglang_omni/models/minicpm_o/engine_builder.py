@@ -7,7 +7,7 @@ from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.hf_transformers import get_tokenizer
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
-from sglang.srt.mem_cache.memory_pool import KVCache, MHATokenToKVPool, ReqToTokenPool
+from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
 from sglang.srt.models.registry import ModelRegistry
 from sglang.srt.server_args import ServerArgs
 from transformers import PreTrainedTokenizerBase
@@ -35,22 +35,13 @@ from sglang_omni.scheduling.generation_batch_policy import (
     validate_generation_batch_policy,
 )
 from sglang_omni.scheduling.omni_scheduler import OmniScheduler
+from sglang_omni.scheduling.sglang_backend.history_cut import check_history_cut_kv_cache
 from sglang_omni.scheduling.sglang_backend.output_processor import SGLangOutputProcessor
 
 
 def check_window_kv_cache(window: MiniCPMODuplexWindow, kv_cache: KVCache) -> None:
-    """Refuse a thinker window over a KV cache whose token rows a cut cannot move in place."""
-    # note (0xtoward): A quantized KV recipe reads back a dequantized copy, and other layouts or pools hold no token rows to move.
-    if window.sliding_window_mode != "off" and (
-        type(kv_cache) is not MHATokenToKVPool
-        or kv_cache.is_quantized_kv_cache
-        or kv_cache.kv_cache_layout != "nhd"
-    ):
-        raise ValueError(
-            f"window.sliding_window_mode {window.sliding_window_mode} moves retained thinker KV "
-            "in place, which needs a bf16 or fp8 KV cache in the NHD layout; got "
-            f"{type(kv_cache).__name__}. Serve this cache with --window.sliding_window_mode off."
-        )
+    if window.sliding_window_mode != "off":
+        check_history_cut_kv_cache(kv_cache)
     else:
         pass
 
