@@ -80,7 +80,8 @@ def shift_neox_key_positions(
             f"at most the key head dimension {keys.shape[-1]}"
         )
     else:
-        cosine, sine = cos_sin_cache[distances].float().unsqueeze(1).chunk(2, -1)
+        positions = distances[:1] if distances.stride(0) == 0 else distances
+        cosine, sine = cos_sin_cache[positions].float().unsqueeze(1).chunk(2, -1)
         first_half, second_half = keys[..., :rotary_dimension].float().chunk(2, -1)
         rotated = torch.cat(
             (
@@ -205,17 +206,24 @@ def cut_retained_kv(
     ), f"history cut {cut.ranges} passes the committed KV of {kv.kv_committed_len} tokens"
     kept_length = kv.kv_committed_len - cut.length
     row = rows.req_to_token_pool.req_to_token[kv.req_pool_idx]
-    kept_ends = [start for start, _ in cut.ranges[1:]] + [kv.kv_committed_len]
-    kept_positions = torch.cat(
-        [
-            torch.arange(end, kept_end, device=row.device)
-            for (_, end), kept_end in zip(cut.ranges, kept_ends)
-        ]
-    )
-    distances = kept_positions - torch.arange(
-        first_start, kept_length, device=row.device
-    )
-    source_slots = row[kept_positions].to(torch.int64)
+    if len(cut.ranges) == 1:
+        # note (wangzihao): A contiguous cut moves the entire suffix by the same distance.
+        source_slots = row[cut.ranges[0][1] : kv.kv_committed_len].to(torch.int64)
+        distances = torch.full((1,), cut.length, device=row.device).expand_as(
+            source_slots
+        )
+    else:
+        kept_ends = [start for start, _ in cut.ranges[1:]] + [kv.kv_committed_len]
+        kept_positions = torch.cat(
+            [
+                torch.arange(end, kept_end, device=row.device)
+                for (_, end), kept_end in zip(cut.ranges, kept_ends)
+            ]
+        )
+        distances = kept_positions - torch.arange(
+            first_start, kept_length, device=row.device
+        )
+        source_slots = row[kept_positions].to(torch.int64)
     target_slots = row[first_start:kept_length].to(torch.int64)
     move_retained_kv(
         attention_kv_cache(kv_cache),

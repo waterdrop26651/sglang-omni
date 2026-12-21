@@ -184,7 +184,7 @@ class AmphionLiveThinkerAdapter(
             prompt_end - self.window.window_high_tokens,
             history_length - history_capacity,
         )
-        if required > 0 or state.has_cut_history:
+        if required > 0 or state.dropped_positions > 0:
             # note (wangzihao): Replaying shortened ids cannot reconstruct the hybrid recurrent state.
             assert self.scheduler is not None
             record = self.scheduler.tree_cache.session_records().get(
@@ -208,7 +208,8 @@ class AmphionLiveThinkerAdapter(
             start = starts[0][0]
             target = start + max(required, prompt_end - self.window.window_low_tokens)
             index = min(len(starts) - 1, bisect_left(starts, (target, 0)))
-            return HistoryCut(((start, starts[index][0]),))
+            offset = state.dropped_positions
+            return HistoryCut(((start - offset, starts[index][0] - offset),))
 
     def on_history_cut(
         self, session_identity: SessionIdentity, cut: HistoryCut
@@ -217,22 +218,22 @@ class AmphionLiveThinkerAdapter(
         starts = state.frame_starts
         assert starts is not None
         [(start, end)] = cut.ranges
-        count = bisect_left(starts, (end, 0))
-        assert starts[0][0] == start and starts[count][0] == end
-        first_row, end_row = starts[0][1], starts[count][1]
-        removed_rows = end_row - first_row
-        removed_tokens = end - start
-        del state.fusion_rows[first_row:end_row]
-        starts[:] = [
-            (pos - removed_tokens, row - removed_rows) for pos, row in starts[count:]
-        ]
+        absolute_end = end + state.dropped_positions
+        count = bisect_left(starts, (absolute_end, 0))
+        assert starts[0][0] == start + state.dropped_positions
+        assert starts[count][0] == absolute_end
+        first_row = starts[0][1] - state.dropped_rows
+        removed_rows = starts[count][1] - starts[0][1]
+        del state.fusion_rows[first_row : first_row + removed_rows]
+        del starts[:count]
         # note (wangzihao): The snapshot shares both lists. An abort rolls back only the new frame.
         checkpoint = self.checkpoints[session_identity]
         checkpoint.fusion_row_count -= removed_rows
         checkpoint.frame_count -= count
-        state.position_count -= removed_tokens
-        checkpoint.saved.position_count -= removed_tokens
-        state.has_cut_history = checkpoint.saved.has_cut_history = True
+        for snapshot in (state, checkpoint.saved):
+            snapshot.position_count -= end - start
+            snapshot.dropped_positions += end - start
+            snapshot.dropped_rows += removed_rows
 
     def shift_key_positions(
         self, keys: torch.Tensor, distances: torch.Tensor

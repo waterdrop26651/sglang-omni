@@ -55,6 +55,8 @@ DEFAULT_OPENING_SYSTEM_TOKENS = 24
 # note (bianyutong): Cover 25 replay frames plus yield and the current frame.
 PREFILL_TOKENS_PER_SESSION = 28
 KV_TOKENS_PER_SESSION = 4096
+# note (wangzihao): SGLang charges a rounding page and needs strictly more than one spare token for ignore_eos.
+WINDOW_ADMISSION_TOKENS = 3
 EngineOverrideValue = str | int | float | bool | list[int] | list[str] | None
 
 
@@ -163,7 +165,7 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
                 f"exceeding context length {self.context_length}"
             )
         else:
-            return peak * self.max_open_sessions
+            return (peak + WINDOW_ADMISSION_TOKENS) * self.max_open_sessions
 
     def generation_defaults(
         self, *, dtype: str
@@ -209,6 +211,16 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
             pass
 
     def validate_before_infrastructure(self, server_args: ServerArgs) -> None:
+        server_config = resolved_view(server_args)
+        if self.window.sliding_window_mode == "basic" and (
+            server_config.page_size != 1
+            or (server_config.chunked_prefill_size or 0) > 0
+        ):
+            raise ValueError(
+                "AmphionLive window requires page_size=1 and unchunked frame prefill"
+            )
+        else:
+            pass
         validate_generation_batch_policy(
             model_name=self.model_name,
             server_args=server_args,

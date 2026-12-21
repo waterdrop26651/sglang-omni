@@ -43,9 +43,10 @@ class AmphionLiveSessionState:
     previous_token_id: int
     idle_pause: bool
     replay_barge_in: bool
-    # note (wangzihao): Each completed frame can span multiple fusion tensors during header or tool decoding.
+    # note (wangzihao): Absolute token and fusion tensor offsets avoid renumbering every surviving frame at each cut.
     frame_starts: list[tuple[int, int]] | None = None
-    has_cut_history: bool = False
+    dropped_positions: int = 0
+    dropped_rows: int = 0
     fusion_rows: list[torch.Tensor] = field(default_factory=list)
     opening_chunk: TimedChunk | None = None
     position_count: int = 0

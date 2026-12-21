@@ -11,6 +11,9 @@ from pydantic import ValidationError
 
 from sglang_omni.admission import ContextExhaustedError
 from sglang_omni.models.amphionlive.config import AmphionLiveWindow
+from sglang_omni.models.amphionlive.engine_builder import (
+    AmphionLiveThinkerEngineBuilder,
+)
 from sglang_omni.models.amphionlive.fusion import DuplexHeads
 from sglang_omni.models.amphionlive.prefill_fusion import (
     AmphionLiveUnitRequestData,
@@ -144,7 +147,8 @@ def test_cuts_keep_the_system_and_whole_frames_across_an_abort() -> None:
                 )
             else:
                 pass
-            assert state.has_cut_history and state.position_count == 12
+            assert state.dropped_positions == (4 if index == 3 else 8)
+            assert state.position_count == 12
             kept = torch.cat(slice_fusion_suffix(state, 0, 12))
             assert torch.equal(kept, torch.cat([before[:4], before[8:]]))
         else:
@@ -255,3 +259,23 @@ def test_paused_frames_keep_speech_flags_on_the_absolute_audio_clock() -> None:
     assert not state.is_speech_at(399)
     assert not state.is_speech_at(state.first_block - 1, over_reply=True)
     assert state.user_speech_run(400, 1, 3) == 3
+
+
+def test_concurrent_windows_reserve_decode_and_admission_space_per_session() -> None:
+    adapter = open_thinker()
+    builder = AmphionLiveThinkerEngineBuilder(
+        adapter.spec,
+        max_open_sessions=4,
+        quantization=None,
+        enable_prefill_cuda_graph=False,
+        prefill_coalesce_wait_ms=0,
+        window=adapter.window,
+    )
+    builder.layout = adapter.layout
+    _, burst = adapter.next_frame_token_counts(adapter.states[SESSION])
+    builder.context_length = adapter.window.window_high_tokens + burst
+    defaults = builder.generation_defaults(dtype="bfloat16")
+    assert defaults["max_total_tokens"] == 4 * (builder.context_length + 3)
+    builder.context_length -= 1
+    with pytest.raises(ValueError, match="exceeding context length"):
+        builder.generation_defaults(dtype="bfloat16")
