@@ -142,7 +142,7 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
         if window.sliding_window_mode == "basic" and not spec.is_hybrid_backbone:
             raise ValueError("AmphionLive window requires the 9B hybrid Thinker")
         else:
-            self.window = window
+            self.window: AmphionLiveWindow = window
         self.spec: AmphionLiveSpec = spec
         self.max_open_sessions: int = max(1, int(max_open_sessions))
         self.quantization: QuantizationKind | None = quantization
@@ -156,16 +156,16 @@ class AmphionLiveThinkerEngineBuilder(SGLangGenerationEngineBuilder):
             self.model_arch_override = AMPHIONLIVE_QWEN3_ARCH
 
     def required_window_tokens(self) -> int:
-        peak = self.window.window_high_tokens + frame_decode_budget(
+        peak_tokens = self.window.window_high_tokens + frame_decode_budget(
             len(self.layout.header_ids)
         )
-        if peak > self.context_length:
+        if peak_tokens > self.context_length:
             raise ValueError(
-                f"AmphionLive window and decode burst need {peak} tokens per session, "
+                f"AmphionLive window and decode burst need {peak_tokens} tokens per session, "
                 f"exceeding context length {self.context_length}"
             )
         else:
-            return (peak + WINDOW_ADMISSION_TOKENS) * self.max_open_sessions
+            return (peak_tokens + WINDOW_ADMISSION_TOKENS) * self.max_open_sessions
 
     def generation_defaults(
         self, *, dtype: str

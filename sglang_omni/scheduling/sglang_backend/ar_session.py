@@ -360,7 +360,7 @@ class ARSessionBridge:
         self.sessions: dict[str, BridgeSession] = {}
         self.units_by_request_id: dict[str, SessionUnit] = {}
         self.cancelling_request_id: str | None = None
-        self.history_cut_count = 0
+        self.history_cut_count: int = 0
 
     def drain(self) -> None:
         self.bridge_scheduler.synchronize_launched_decode()
