@@ -141,9 +141,9 @@ class AmphionLiveThinkerAdapter(
         replay_barge_in = read_bool(decode_overrides, "replay_barge_in", True)
 
         windowed = self.window.sliding_window_mode == "basic"
-        if windowed and len(system_ids) >= self.window.window_high_tokens:
+        if windowed and len(system_ids) + 2 > self.window.window_high_tokens:
             raise ContextExhaustedError(
-                f"{ContextExhaustedError.CODE}: system prefix leaves no space for an AmphionLive frame"
+                f"{ContextExhaustedError.CODE}: system prefix must leave room for two AmphionLive frames"
             )
         else:
             pass
@@ -221,16 +221,17 @@ class AmphionLiveThinkerAdapter(
         assert starts[0][0] == start and starts[count][0] == end
         first_row, end_row = starts[0][1], starts[count][1]
         removed_rows = end_row - first_row
+        removed_tokens = end - start
         del state.fusion_rows[first_row:end_row]
         starts[:] = [
-            (pos - cut.length, row - removed_rows) for pos, row in starts[count:]
+            (pos - removed_tokens, row - removed_rows) for pos, row in starts[count:]
         ]
         # note (wangzihao): The snapshot shares both lists. An abort rolls back only the new frame.
         checkpoint = self.checkpoints[session_identity]
         checkpoint.fusion_row_count -= removed_rows
         checkpoint.frame_count -= count
-        state.position_count -= cut.length
-        checkpoint.saved.position_count -= cut.length
+        state.position_count -= removed_tokens
+        checkpoint.saved.position_count -= removed_tokens
         state.has_cut_history = checkpoint.saved.has_cut_history = True
 
     def shift_key_positions(

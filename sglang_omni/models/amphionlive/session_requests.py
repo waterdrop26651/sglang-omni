@@ -148,13 +148,14 @@ class SessionRequestsMixin:
         if starts is None:
             return available - state.position_count
         else:
-            # note (wangzihao): The latest frame supplies the carry token for the next append.
-            reclaimable = starts[-1][0] - starts[0][0] if starts else 0
-            return (
-                min(available, self.window.window_high_tokens)
-                - state.position_count
-                + reclaimable
+            remaining = (
+                min(available, self.window.window_high_tokens) - state.position_count
             )
+        if starts:
+            return remaining + starts[-1][0] - starts[0][0]
+        else:
+            # note (wangzihao): The first frame must leave a slot for its successor before it becomes droppable.
+            return remaining - 1
 
     def queue_insert_if_present(
         self,
@@ -273,8 +274,8 @@ class SessionRequestsMixin:
         new_position_count, max_burst_tokens = self.next_frame_token_counts(state)
         if new_position_count > self.frame_budget(state, max_burst_tokens):
             raise ContextExhaustedError(
-                f"{ContextExhaustedError.CODE}: AmphionLive Thinker session reached context limit "
-                f"{self.context_length}"
+                f"{ContextExhaustedError.CODE}: AmphionLive Thinker cannot fit the next frame "
+                "and decode burst in the available context"
             )
         else:
             pass
