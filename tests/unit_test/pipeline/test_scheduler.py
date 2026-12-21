@@ -4612,7 +4612,6 @@ def install_tp_broadcast(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(omni_scheduler_module, "broadcast_pyobj", broadcast_pyobj)
 
 
-@pytest.mark.parametrize("tp_size", [1, 2])
 @pytest.mark.parametrize("tp_size,cut", [(1, True), (1, False), (2, True)])
 def test_a_frame_arriving_during_a_cut_can_join_the_same_prefill(
     monkeypatch: pytest.MonkeyPatch, tp_size: int, cut: bool
@@ -4652,6 +4651,7 @@ def test_a_frame_arriving_during_a_cut_can_join_the_same_prefill(
     assert admitted == (["first", "second"] if cut and tp_size == 1 else ["first"])
 
 
+@pytest.mark.parametrize("tp_size", [1, 2])
 @pytest.mark.parametrize(
     "timeout_env,placement",
     [
