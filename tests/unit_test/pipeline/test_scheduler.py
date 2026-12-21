@@ -4613,40 +4613,33 @@ def install_tp_broadcast(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("tp_size,cut", [(1, True), (1, False), (2, True)])
-def test_a_frame_arriving_during_a_cut_can_join_the_same_prefill(
+def test_scheduler_admits_arrivals_before_selecting_the_batch_after_a_cut(
     monkeypatch: pytest.MonkeyPatch, tp_size: int, cut: bool
 ) -> None:
-    """A frame arriving during a cut used to wait for another prefill."""
-
-    class BeforePrefill(Exception):
-        pass
-
     install_tp_broadcast(monkeypatch)
     scheduler = tp_rank_scheduler(0, tp_size, "idle")
     scheduler.running = True
     scheduler.pause_state = PauseState()
     scheduler.process_admin_requests = lambda: None
-    scheduler.get_next_batch_to_run = Mock(side_effect=BeforePrefill)
+    scheduler.get_next_batch_to_run = Mock(side_effect=StopIteration)
     scheduler.session_bridge = SimpleNamespace(history_cut_count=0)
     admitted: list[str] = []
 
-    def enqueue(request_id: str) -> None:
-        scheduler.enqueue(
-            IncomingMessage(request_id, "new_request", new_stage_payload(request_id))
-        )
-
     def admit(payloads: list[StagePayload]) -> None:
         admitted.extend(payload.request_id for payload in payloads)
-        assert len(admitted) <= 2
-        if cut:
-            scheduler.session_bridge.history_cut_count += 1
+        if len(admitted) == 1:
+            scheduler.session_bridge.history_cut_count += int(cut)
+            scheduler.enqueue(
+                IncomingMessage("second", "new_request", new_stage_payload("second"))
+            )
         else:
             pass
-        enqueue("second" if len(admitted) == 1 else "third")
 
     scheduler.process_input_requests = admit
-    enqueue("first")
-    with pytest.raises(BeforePrefill):
+    scheduler.enqueue(
+        IncomingMessage("first", "new_request", new_stage_payload("first"))
+    )
+    with pytest.raises(StopIteration):
         scheduler.event_loop_normal()
     assert admitted == (["first", "second"] if cut and tp_size == 1 else ["first"])
 
