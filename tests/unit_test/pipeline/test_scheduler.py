@@ -68,6 +68,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.observability.metrics_collector import QueueCount, SchedulerStats
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.session.session_controller import Session
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.tree_slots import tree_slots_of
 
@@ -104,7 +105,12 @@ from sglang_omni.scheduling.omni_scheduler import (
     PendingDecode,
 )
 from sglang_omni.scheduling.pd_scheduler import OmniPrefillScheduler
-from sglang_omni.scheduling.sglang_backend.ar_session import ARSessionAdapter
+from sglang_omni.scheduling.sglang_backend.ar_session import (
+    ARSessionAdapter,
+    ARSessionBridge,
+    BridgeSession,
+)
+from sglang_omni.scheduling.sglang_backend.history_cut import HistoryCut
 from sglang_omni.scheduling.sglang_backend.request_data import SGLangARRequestData
 from sglang_omni.scheduling.simple_scheduler import SimpleScheduler
 from sglang_omni.scheduling.stage_cache import StageOutputCache
@@ -118,7 +124,11 @@ from sglang_omni.scheduling.types import (
 )
 from sglang_omni.serve.openai_errors import is_bad_request_error
 from tests.unit_test.fixtures.pipeline_fakes import DenseModelConfig
-from tests.unit_test.fixtures.tiny_speculative_session import run_tiny_engine
+from tests.unit_test.fixtures.tiny_speculative_session import (
+    TinyTextAdapter,
+    run_tiny_engine,
+    session_payload,
+)
 from tests.unit_test.pipeline.helpers import run_scheduler
 
 
@@ -4610,6 +4620,93 @@ def install_tp_broadcast(monkeypatch: pytest.MonkeyPatch) -> None:
             return pickle.loads(published["messages"])
 
     monkeypatch.setattr(omni_scheduler_module, "broadcast_pyobj", broadcast_pyobj)
+
+
+@pytest.mark.parametrize("scenario", ["cut", "no-cut", "tp", "paused", "stop"])
+def test_normal_loop_admits_arrivals_during_a_history_cut_once(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: Literal["cut", "no-cut", "tp", "paused", "stop"],
+) -> None:
+    """A sibling arriving during a cut can join the next prefill, but its own cut cannot postpone that prefill again."""
+
+    class EndIteration(Exception):
+        pass
+
+    install_tp_broadcast(monkeypatch)
+    scheduler = tp_rank_scheduler(0, 2 if scenario == "tp" else 1, "idle")
+    scheduler.running = True
+    scheduler.pause_state = PauseState()
+    scheduler.process_admin_requests = Mock(side_effect=[None, EndIteration])
+    scheduler.get_next_batch_to_run = Mock(side_effect=EndIteration)
+    scheduler.max_req_len = 32
+    scheduler.model_config = SimpleNamespace(vocab_size=32)
+    scheduler.req_to_token_pool = SimpleNamespace(free_slots=[1, 2, 3])
+    scheduler.token_to_kv_pool_allocator = SimpleNamespace(
+        page_size=1, available_size=lambda: 64
+    )
+    scheduler.tree_cache.session_records.return_value = {}
+    scheduler.tree_cache.evictable_size.return_value = 0
+    adapter = TinyTextAdapter(Mock())
+    bridge = ARSessionBridge(scheduler, adapter)
+    scheduler.session_bridge = bridge
+    sessions = {}
+    for session_id in ("first", "sibling"):
+        bridge.sessions[session_id] = BridgeSession(
+            session_identity=SessionIdentity(session_id)
+        )
+        session = Session(0, session_id, streaming=True)
+        seed = Req(
+            f"{session_id}-seed",
+            "",
+            array("q", [1, 2]),
+            SamplingParams(max_new_tokens=1),
+            vocab_size=32,
+        )
+        seed.refresh_fill_ids()
+        session.finish_req(seed)
+        sessions[session_id] = session
+    scheduler.session_controller = SimpleNamespace(get=sessions.get)
+
+    def enqueue_unit(session_id: str) -> None:
+        payload = session_payload(session_id, session_id, [3], 1)
+        scheduler.enqueue(IncomingMessage(session_id, "new_request", payload))
+
+    def plan_cut(
+        session_identity: SessionIdentity,
+        request_data: SGLangARRequestData,
+        history_length: int,
+        history_capacity: int,
+    ) -> HistoryCut | None:
+        enqueue_unit("sibling" if session_identity.id == "first" else "later")
+        if scenario == "stop":
+            scheduler.enqueue(IncomingMessage("", "stop"))
+        elif scenario == "paused":
+            scheduler.pause_state.pause()
+        else:
+            pass
+        return None if scenario == "no-cut" else HistoryCut(((0, 1),))
+
+    adapter.plan_history_cut = plan_cut
+    enqueue_unit("first")
+    if scenario == "stop":
+        scheduler.event_loop_normal()
+        assert not scheduler.running and scheduler.inbox.empty()
+    else:
+        with pytest.raises(EndIteration):
+            scheduler.event_loop_normal()
+        assert scheduler.inbox.get_nowait().request_id == (
+            "later" if scenario == "cut" else "sibling"
+        )
+    assert scheduler.get_next_batch_to_run.called == (
+        scenario not in ("paused", "stop")
+    )
+    assert [request.rid for request in scheduler.waiting_queue] == (
+        ["first", "sibling"] if scenario == "cut" else ["first"]
+    )
+    assert list(scheduler.waiting_queue[0].origin_input_ids) == (
+        [1, 2, 3] if scenario == "no-cut" else [2, 3]
+    )
+    assert scheduler.outbox.empty()
 
 
 @pytest.mark.parametrize("tp_size", [1, 2])

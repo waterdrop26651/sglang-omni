@@ -7,6 +7,7 @@ import threading
 from array import array
 from collections import deque
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from typing import Literal
@@ -15,6 +16,7 @@ from unittest.mock import Mock
 import msgpack
 import pytest
 import torch
+from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import SessionParams, TokenizedGenerateReqInput
 from sglang.srt.managers.schedule_batch import (
@@ -30,7 +32,11 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams, MatchResult
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    HybridLinearKVPool,
+    MambaPool,
+    MHATokenToKVPool,
+)
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -66,6 +72,11 @@ from sglang_omni.scheduling.sglang_backend.ar_session import (
     ARSessionPreparation,
     BridgeSession,
     SessionUnit,
+)
+from sglang_omni.scheduling.sglang_backend.history_cut import (
+    HistoryCut,
+    cut_retained_kv,
+    shift_neox_key_positions,
 )
 from sglang_omni.scheduling.sglang_backend.request_data import (
     EmbeddingSpan,
@@ -1137,6 +1148,79 @@ def test_session_kv_snapshot_reports_the_window_cursor_of_a_sliding_window_sessi
     assert snapshot["session_logical_length"] == 20
     assert snapshot["session_swa_evicted_length"] == 12
     assert snapshot["session_window_kv_positions"] == 8
+
+
+def test_hybrid_cut_preserves_recurrent_state_and_unrotated_key_tail() -> None:
+    """Sparse full-attention layer IDs used to fail a cut before the next unit could reuse the row."""
+    shape = Mamba2StateShape.create(
+        tp_world_size=1,
+        intermediate_size=8,
+        n_groups=1,
+        num_heads=1,
+        head_dim=8,
+        state_size=8,
+        conv_kernel=4,
+    )
+    recurrent_pool = MambaPool(
+        size=1,
+        spec_state_size=0,
+        device="cpu",
+        mamba_layer_ids=[0, 2],
+        cache_params=Mamba2CacheParams(layers=[0, 2], shape=shape),
+    )
+    pool = HybridLinearKVPool(
+        size=4,
+        dtype=torch.float32,
+        page_size=1,
+        head_num=1,
+        head_dim=8,
+        full_attention_layer_ids=[1, 3],
+        device="cpu",
+        mamba_pool=recurrent_pool,
+    )
+    generator = torch.Generator().manual_seed(0)
+    recurrent = recurrent_pool.mamba_cache
+    recurrent_before = [
+        buffer.normal_(generator=generator).clone()
+        for buffer in (*recurrent.conv, recurrent.temporal)
+    ]
+    expected_layers: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+    for layer_id in (1, 3):
+        keys = pool.get_key_buffer(layer_id).normal_(generator=generator).clone()
+        values = pool.get_value_buffer(layer_id).normal_(generator=generator).clone()
+        # note (wangzihao): Dropping slot 1 moves slots 3 and 2 down one position, rotating the first Neox pair by a negative quarter turn.
+        moved_keys = keys[[3, 2]]
+        keys[[1, 3]] = moved_keys
+        keys[[1, 3], :, 0] = moved_keys[:, :, 2]
+        keys[[1, 3], :, 2] = -moved_keys[:, :, 0]
+        values[[1, 3]] = values[[3, 2]]
+        expected_layers.append((layer_id, keys, values))
+    rows = SimpleNamespace(
+        req_to_token_pool=SimpleNamespace(req_to_token=torch.tensor([[4, 1, 3, 2]])),
+        page_size=1,
+        free_kv_row=Mock(),
+    )
+    record = ReqKvInfo(req_pool_idx=0, kv_committed_len=4, kv_allocated_len=4)
+    cos_sin_cache = torch.tensor([[1.0, 1.0, 0.0, 0.0], [0.0, 1.0, 1.0, 0.0]])
+
+    cut_retained_kv(
+        rows,
+        pool,
+        record,
+        HistoryCut(((1, 2),)),
+        partial(shift_neox_key_positions, cos_sin_cache=cos_sin_cache),
+    )
+
+    for layer_id, keys, values in expected_layers:
+        assert torch.equal(pool.get_key_buffer(layer_id), keys)
+        assert torch.equal(pool.get_value_buffer(layer_id), values)
+    recurrent = pool.mamba_pool.mamba_cache
+    for buffer, before in zip(
+        (*recurrent.conv, recurrent.temporal), recurrent_before, strict=True
+    ):
+        assert torch.equal(buffer, before)
+    assert (record.kv_committed_len, record.kv_allocated_len) == (3, 3)
+    rows.free_kv_row.assert_called_once_with(record, [(3, 4)])
 
 
 def test_drafts_run_only_while_no_unit_runs_and_any_input_stops_them() -> None:

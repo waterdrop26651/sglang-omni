@@ -286,6 +286,10 @@ def materialize_prefill_fusion_batch(
         else:
             new_fusion_rows = slot_row
         assert int(new_fusion_rows.shape[0]) == plan.expected_new_positions
+        if state.frame_starts is not None:
+            state.frame_starts.append((state.position_count, len(state.fusion_rows)))
+        else:
+            pass
         state.fusion_rows.append(new_fusion_rows)
         state.position_count += plan.expected_new_positions
         if state.replay_barge_in:
