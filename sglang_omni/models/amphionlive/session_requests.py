@@ -176,6 +176,18 @@ class SessionRequestsMixin:
                 message_ids = self.layout.message_token_ids(raw_role, raw_text)
                 frame_tokens, burst_tokens = self.next_frame_token_counts(state)
                 remaining_tokens = self.frame_budget(state, burst_tokens) - frame_tokens
+                if raw_role == "tool" and state.frame_starts is not None:
+                    # note (wangzihao): The next append must keep this entire frame, including its decode burst and carried token.
+                    prefix = len(state.system_ids) if state.position_count else 0
+                    remaining_tokens = min(
+                        remaining_tokens,
+                        self.window.window_high_tokens
+                        - prefix
+                        - frame_tokens
+                        - burst_tokens,
+                    )
+                else:
+                    pass
                 if raw_role == "tool" and len(message_ids) > remaining_tokens:
                     return False
                 elif (
