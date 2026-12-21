@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Exercise Thinker sampling, session scheduling and warmup cleanup."""
 
 from __future__ import annotations
 
@@ -396,10 +397,10 @@ def test_timed_input_waits_until_fixed_window_ends() -> None:
     [(None, 0.32), (0.0, 0.16), (250.0, 0.64)],
 )
 def test_delay_budget_controls_the_next_window(
-    budget_milliseconds: float | None, expected_seconds: float
+    tmp_path: Path, budget_milliseconds: float | None, expected_seconds: float
 ) -> None:
     config = NexTickPipelineConfig(
-        model_path="/tmp/dummy", delay_budget_ms=budget_milliseconds
+        model_path=str(tmp_path), delay_budget_ms=budget_milliseconds
     )
     budget_seconds = config.stage_factory_kwargs("thinker")["delay_budget_seconds"]
     assert budget_seconds is None or isinstance(budget_seconds, float)

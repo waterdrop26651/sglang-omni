@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Check input timing, silence thresholds and adaptive decision windows."""
 
 from __future__ import annotations
 

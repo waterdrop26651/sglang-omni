@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""NexTick on the shared realtime protocol: text deltas, and one decision record per decision."""
+"""NexTick realtime text decisions or one audio and text response per spoken turn."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 
 from sglang_omni.client.client import Client
-from sglang_omni.models.nextick.config import NexTickPipelineConfig
+from sglang_omni.models.nextick.config import (
+    NexTickPipelineConfig,
+    NexTickSpeechPipelineConfig,
+)
 from sglang_omni.models.nextick.session_adapter import DECISION_FORMAT
+from sglang_omni.models.nextick.talker_spec import OUTPUT_SAMPLE_RATE
 from sglang_omni.proto.request import OmniRequest
 from sglang_omni.proto.session import OutputChunk, SessionIdentity, SessionLimits
 from sglang_omni.serve.realtime.adapters import CoordinatorAdapter
@@ -16,10 +20,13 @@ from sglang_omni.serve.realtime.manager import (
     runtime_limits_for_pipeline,
 )
 from sglang_omni.serve.realtime.output import (
+    AudioDelta,
+    AudioFinished,
     OutputEvent,
     PluginChunk,
     ResponseFinished,
     ResponseStarted,
+    ResponseStatus,
     TextDelta,
     TextFinished,
 )
@@ -95,7 +102,85 @@ class NexTickOutput:
             pass
 
 
-def make_adapter(client: Client, limits: SessionLimits) -> CoordinatorAdapter:
+class NexTickVoiceOutput:
+    """Turn native voice chunks into a single response, including delayed vocoder audio."""
+
+    def __init__(self) -> None:
+        self.response_id: str | None = None
+        self.serial: int = 0
+        self.transcript: str = ""
+        self.has_audio: bool = False
+
+    def __call__(self, output: OutputChunk) -> list[OutputEvent]:
+        payload = output.payload
+        if output.modality != "voice":
+            return []
+        elif not isinstance(payload, dict):
+            raise ValueError("Invalid NexTick voice payload")
+        else:
+            text, pcm = payload["text"], payload["pcm"]
+        if not isinstance(text, str) or not isinstance(pcm, bytes) or len(pcm) % 2:
+            raise ValueError("NexTick voice expects text and PCM16 bytes")
+        else:
+            events: list[OutputEvent] = []
+        if self.response_id is None:
+            if not text and not pcm:
+                return []
+            else:
+                identity = output.session_identity
+                self.response_id = (
+                    f"{identity.id}-o{identity.open_index}-response-{self.serial}"
+                )
+                self.serial += 1
+                events.append(ResponseStarted(self.response_id))
+        else:
+            pass
+        response_id = self.response_id
+        item_id = response_id + "-item"
+        if text:
+            self.transcript += text
+            events.append(TextDelta(response_id, item_id, text))
+        else:
+            pass
+        if pcm:
+            self.has_audio = True
+            events.append(AudioDelta(response_id, item_id, pcm))
+        else:
+            pass
+        if payload["end_of_turn"] or output.eos or payload["is_speech_cut"]:
+            events.append(TextFinished(response_id, item_id, self.transcript))
+            if self.has_audio:
+                events.append(AudioFinished(response_id, item_id))
+            else:
+                pass
+            if payload["is_speech_cut"] and output.eos:
+                status: ResponseStatus = "incomplete"
+                reason = "input_end"
+            elif payload["is_speech_cut"]:
+                status, reason = "cancelled", "interrupted"
+            else:
+                status, reason = "completed", "stop"
+            events.append(
+                ResponseFinished(
+                    response_id,
+                    item_id,
+                    self.transcript,
+                    self.has_audio,
+                    status,
+                    reason,
+                )
+            )
+            self.response_id = None
+            self.transcript = ""
+            self.has_audio = False
+        else:
+            pass
+        return events
+
+
+def make_adapter(
+    client: Client, limits: SessionLimits, *, speech: bool = False
+) -> CoordinatorAdapter:
     def request(config: SessionConfiguration) -> OmniRequest:
         if config.get("instructions"):
             return OmniRequest(inputs={"instructions": config["instructions"]})
@@ -105,7 +190,7 @@ def make_adapter(client: Client, limits: SessionLimits) -> CoordinatorAdapter:
     return CoordinatorAdapter(
         client,
         request_builder=request,
-        output_converter=NexTickOutput(),
+        output_converter=NexTickVoiceOutput() if speech else NexTickOutput(),
         input_sample_rate_hz=SAMPLE_RATE,
         atomic_consumption=True,
         limits=limits,
@@ -116,15 +201,17 @@ def deployment(
     client: Client, pipeline_config: NexTickPipelineConfig
 ) -> RealtimeDeployment:
     limits = SessionLimits()
+    speech = isinstance(pipeline_config, NexTickSpeechPipelineConfig)
     return RealtimeDeployment(
         Capabilities(
             interaction="native",
             input_sample_rate_hz=SAMPLE_RATE,
-            output_modalities=("text",),
+            output_sample_rate_hz=OUTPUT_SAMPLE_RATE if speech else SAMPLE_RATE,
+            output_modalities=("audio", "text") if speech else ("text",),
             native_unit_ms=NATIVE_UNIT_MS,
             tail_policy="flush",
         ),
-        lambda: make_adapter(client, limits),
+        lambda: make_adapter(client, limits, speech=speech),
         limits=runtime_limits_for_pipeline(
             pipeline_config, RuntimeLimits(cleanup_timeout_s=limits.operation_timeout_s)
         ),

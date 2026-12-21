@@ -159,7 +159,7 @@ class NexTickAudioEncoder(nn.Module):
         encoder_config = nemo_encoder_config(
             meta["nemo_encoder"], meta["att_context_size"]
         )
-        encoder_config._attn_implementation = "sdpa"  # noqa: leading-underscore  # The encoder reads this Transformers field.
+        encoder_config._attn_implementation = "sdpa"  # noqa: SLF001  # Transformers requires this leading-underscore field.
         # The encoder state pool reads its layout from config.encoder_config, the shape a full ASR model has.
         self.config: NexTickAudioConfig = NexTickAudioConfig(
             encoder_config=encoder_config

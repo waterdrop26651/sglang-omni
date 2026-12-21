@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Check streaming encoder parity, batching and delivery to the Thinker."""
 
 from __future__ import annotations
 
@@ -581,13 +582,13 @@ def test_queued_arrival_still_gathers_next_peer(bundle_dir: Path) -> None:
     scheduler.release_sessions_on_scheduler_stop()
 
 
-def test_pipeline_load_order_and_audio_route() -> None:
-    config = NexTickPipelineConfig(model_path="/tmp/dummy")
+def test_pipeline_load_order_and_audio_route(tmp_path: Path) -> None:
+    config = NexTickPipelineConfig(model_path=str(tmp_path))
     assert config.encoder_gather_window_ms == 25.0
     assert config.stage_factory_kwargs("perception")["gather_window_ms"] == 25.0
     assert config.fixed_window_ms is None
     assert config.stage_factory_kwargs("thinker")["fixed_window_seconds"] is None
-    fixed = NexTickPipelineConfig(model_path="/tmp/dummy", fixed_window_ms=160.0)
+    fixed = NexTickPipelineConfig(model_path=str(tmp_path), fixed_window_ms=160.0)
     thinker_kwargs = fixed.stage_factory_kwargs("thinker")
     assert thinker_kwargs["fixed_window_seconds"] == pytest.approx(0.16)
     assert config.resolved_entry_stage == "perception"

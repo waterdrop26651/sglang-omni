@@ -220,8 +220,8 @@ class NexTickThinkerAdapter(ARSessionAdapter):
         if payload.data["is_last"] or unit_end_seconds >= end_seconds - 1e-9:
             return ARSessionPreparation()
         else:
-            # The frames wait in the queue; the unit's result carries nothing.
-            payload.data = {}
+            # An unfinished window must not look like a decision to stop speaking.
+            payload.data = {"is_decision": False}
             return ARSessionPreparation(bypass_generation=True)
 
     def build(
@@ -350,6 +350,8 @@ class NexTickThinkerAdapter(ARSessionAdapter):
             else choose_window_seconds(window_probabilities, self.window_rule)
         )
         request_data.decision_record = {
+            "is_decision": True,
+            "end_of_turn": self.bundle.token_ids.turn_eos in token_ids,
             "token_ids": token_ids,
             "is_capped": request_data.is_cap_reached,
             "window_probabilities": window_probabilities,
