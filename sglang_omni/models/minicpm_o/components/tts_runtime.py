@@ -58,17 +58,28 @@ class SharedSpeaker:
 @dataclass(kw_only=True)
 class MiniCPMOVocoderSessionState:
     speaker: SharedSpeaker
-    caches: StreamCaches
+    caches: StreamCaches | None
     pre_lookahead_tokens: int
     pending_codec_token_ids: list[int] = field(
         default_factory=lambda: [SILENCE_TOKEN_ID] * SILENCE_PREFIX_LENGTH
     )
     has_pending_turn: bool = False
 
+    def turn_caches(self) -> StreamCaches:
+        """Materialize a writable copy only when a chunk actually reaches the flow."""
+        if self.caches is None:
+            self.caches = clone_caches(self.speaker.base_caches)
+        else:
+            pass
+        return self.caches
+
     def held(self) -> ResourceUsage:
-        size = estimate_cache_bytes(
-            (self.caches, self.pending_codec_token_ids)
-        ) + estimate_cache_bytes(self.speaker.base_caches)
+        if self.caches is None:
+            size = estimate_cache_bytes(self.pending_codec_token_ids)
+        else:
+            size = estimate_cache_bytes(
+                (self.caches, self.pending_codec_token_ids)
+            ) + estimate_cache_bytes(self.speaker.base_caches)
         return ResourceUsage(slots={"tts": 1}, bytes=size)
 
 
@@ -81,7 +92,14 @@ class MiniCPMOVocoderRuntime:
         *,
         max_state_bytes_per_session: int,
         max_open_sessions: int,
+        lazy_turn_caches: bool = False,
+        max_warmup_batch_size: int | None = None,
     ) -> None:
+        if max_warmup_batch_size is not None and max_warmup_batch_size < 1:
+            raise ValueError("max_warmup_batch_size must be positive")
+        else:
+            self.max_warmup_batch_size: int | None = max_warmup_batch_size
+        self.lazy_turn_caches: bool = lazy_turn_caches
         self.code2wav = code2wav
         self.max_state_bytes_per_session = max_state_bytes_per_session
         self.max_open_sessions = max_open_sessions
@@ -112,7 +130,7 @@ class MiniCPMOVocoderRuntime:
             pass
         state = MiniCPMOVocoderSessionState(
             speaker=speaker,
-            caches=clone_caches(speaker.base_caches),
+            caches=None if self.lazy_turn_caches else clone_caches(speaker.base_caches),
             pre_lookahead_tokens=self.token2wav.flow.pre_lookahead_len,
         )
         self.speakers[reference_key] = speaker
@@ -180,7 +198,7 @@ class MiniCPMOVocoderRuntime:
                         StreamChunk(
                             token_ids=plans[index][round_index][0],
                             prompt=states[index].speaker.prompt,
-                            caches=states[index].caches,
+                            caches=states[index].turn_caches(),
                             is_last_chunk=plans[index][round_index][1],
                         )
                         for index in forward_indices
@@ -200,7 +218,8 @@ class MiniCPMOVocoderRuntime:
             for session_id in self.sessions
         )
         forward_bytes_per_stream = FORWARD_CACHE_COPIES * max(
-            estimate_cache_bytes(state.caches) for state in states
+            estimate_cache_bytes(state.caches or state.speaker.base_caches)
+            for state in states
         )
         if forward_bytes_per_stream == 0:
             return len(states)
@@ -266,10 +285,13 @@ class MiniCPMOVocoderRuntime:
             self.close_session(request.session_id)
 
     def warm_up_vocoder(self) -> None:
-        # note (Junnan Li): A forward takes at most every open session and a chunk holds at most one window of tokens, and cuDNN keeps its plans per thread.
+        # note (Junnan Li): A chunk holds at most one window of tokens and cuDNN keeps its plans per thread.
         flow = self.token2wav.flow
+        batch_limit = min(
+            self.max_open_sessions, self.max_warmup_batch_size or self.max_open_sessions
+        )
         self.token2wav.warm_up_vocoder(
-            self.max_open_sessions,
+            batch_limit,
             flow.up_rate * (CODEC_CHUNK_SIZE + flow.pre_lookahead_len),
         )
 
@@ -321,7 +343,9 @@ class MiniCPMOVocoderRuntime:
     def reset_turn_state(self, state: MiniCPMOVocoderSessionState) -> None:
         state.has_pending_turn = False
         state.pending_codec_token_ids = [SILENCE_TOKEN_ID] * SILENCE_PREFIX_LENGTH
-        state.caches = clone_caches(state.speaker.base_caches)
+        state.caches = (
+            None if self.lazy_turn_caches else clone_caches(state.speaker.base_caches)
+        )
 
 
 __all__ = [

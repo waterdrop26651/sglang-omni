@@ -308,6 +308,28 @@ class SpeechHooks(BatchedSessionHooks):
     def gathers_peers(self, payload: StagePayload, chunk: TimedChunk) -> bool:
         return vocoder_runs_unit(payload, chunk)
 
+    def try_fast_append(self, append: SessionAppend) -> StagePayload | None:
+        data = append.payload.data
+        if (
+            append.chunk.eos
+            or not isinstance(data, dict)
+            or data["ends_previous_turn"]
+            or vocoder_runs_unit(append.payload, append.chunk)
+        ):
+            return None
+        else:
+            self.emit_voice(
+                append,
+                None,
+                text=data["text"],
+                delegates=data["delegates"],
+                end_of_turn=False,
+                is_speech_cut=data["is_speech_cut"],
+                eos=False,
+            )
+            append.payload.data = None
+            return append.payload
+
     def emit_voice(
         self,
         append: SessionAppend,
@@ -584,6 +606,8 @@ def create_speech_scheduler(
     n_timesteps: int = DEFAULT_SPEECH_SETTINGS.n_timesteps,
     enable_chunk_cuda_graph: bool = DEFAULT_SPEECH_SETTINGS.enable_chunk_cuda_graph,
     gather_window_ms: float = DEFAULT_SPEECH_SETTINGS.gather_window_ms,
+    lazy_turn_caches: bool = False,
+    max_warmup_batch_size: int | None = None,
 ) -> SessionScheduler:
     device = str(resolve_concrete_device(device, gpu_id))
     # note (Junnan Li): Sessions stream one reference each, so the batched-offline options stay off.
@@ -608,6 +632,8 @@ def create_speech_scheduler(
         codec,
         max_state_bytes_per_session=max_state_bytes_per_session,
         max_open_sessions=max_open_sessions,
+        lazy_turn_caches=lazy_turn_caches,
+        max_warmup_batch_size=max_warmup_batch_size,
     )
     reference_audio_bytes = Path(codec.default_prompt_wav).read_bytes()
     # note (Junnan Li): Code2Wav warms only the offline flow, so the streaming chunk graphs and compiled forms are built here.

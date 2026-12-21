@@ -150,6 +150,13 @@ class BatchedSessionHooks(SessionHooks):
 
     gather_window_ms: float = 0.0
 
+    def try_fast_append(self, append: SessionAppend) -> StagePayload | None:
+        """Run CPU-only work on the inbox producer, or return None without side effects.
+
+        Only this session is locked. Other sessions may be inside append_batch.
+        """
+        return None
+
     def append_batch(self, appends: list[SessionAppend]) -> list[StagePayload]:
         """Run one unit for each of several distinct sessions, in order."""
         raise NotImplementedError
@@ -235,6 +242,17 @@ class SessionScheduler(SimpleScheduler[StagePayload, StagePayload]):
         batch_sessions: bool = True,
     ) -> None:
         self.session_hooks = session_hooks
+        self.fast_hooks: BatchedSessionHooks | None = (
+            session_hooks
+            if isinstance(session_hooks, BatchedSessionHooks)
+            and getattr(
+                type(session_hooks),
+                "try_fast_append",
+                BatchedSessionHooks.try_fast_append,
+            )
+            is not BatchedSessionHooks.try_fast_append
+            else None
+        )
         self.request_compute = compute_fn
         self.max_open_sessions = max_open_sessions
         self.max_state_bytes_per_session = max_state_bytes_per_session
@@ -311,10 +329,11 @@ class SessionScheduler(SimpleScheduler[StagePayload, StagePayload]):
                 cursor = self.cursors_by_session.setdefault(
                     session_identity, SessionOperationCursor()
                 )
+                sequence = cursor.next_sequence
                 self.arrivals_by_request_id[message.request_id] = OperationArrival(
                     session_identity=session_identity,
                     operation=session_operation.operation,
-                    sequence=cursor.next_sequence,
+                    sequence=sequence,
                 )
                 cursor.next_sequence += 1
                 if session_operation.should_preempt:
@@ -329,7 +348,77 @@ class SessionScheduler(SimpleScheduler[StagePayload, StagePayload]):
                             pass
                 else:
                     pass
-            return True
+                # A queued predecessor can own the next sequence even if the lock is free.
+                if (
+                    self.fast_hooks is None
+                    or session_operation.operation != "append"
+                    or session is None
+                    or not session.is_open
+                    or self.is_shutting_down
+                    or cursor.runnable_sequence != sequence
+                    or session.fragments
+                    or not session.lock.acquire(blocking=False)
+                ):
+                    return True
+                else:
+                    pass
+            return self.queue_after_fast_append(message, session_operation, session)
+
+    def queue_after_fast_append(
+        self,
+        message: IncomingMessage,
+        operation: SessionOperation,
+        session: StageSession,
+    ) -> bool:
+        """Take ownership of the session lock and queue only a declined append."""
+        request_id = message.request_id
+        identity = operation.session_identity
+        result: StagePayload | Exception | None = None
+        try:
+            if not session.is_open or self.is_shutting_down:
+                return True
+            else:
+                assert self.fast_hooks is not None
+            try:
+                append = self.start_append(message.data, operation, session)
+                if append.context.cancelled.is_set():
+                    return True
+                else:
+                    result = self.fast_hooks.try_fast_append(append)
+                if result is None:
+                    return True
+                else:
+                    emit_session_stage_started(
+                        request_id=request_id,
+                        session_identity=identity,
+                        input_chunk=append.chunk,
+                    )
+                    self.check_usage(identity)
+            except Exception as exc:
+                result = exc
+                try:
+                    self.close_session(identity, session)
+                except Exception as close_error:
+                    result = close_error
+            finally:
+                with self.session_table_lock:
+                    self.append_cancel_events.pop(request_id, None)
+            if self.consume_if_aborted(request_id):
+                pass
+            elif isinstance(result, Exception):
+                self.emit_error(request_id, result, self.outbox)
+            else:
+                self.emit_result(request_id, result, self.outbox)
+            return False
+        finally:
+            # Shutdown skips busy sessions and settlement reacquires their non-reentrant lock.
+            session.lock.release()
+            if result is not None:
+                self.settle_operation(request_id, identity)
+            elif self.is_shutting_down:
+                self.close_on_shutdown(identity)
+            else:
+                pass
 
     def finish_operation(self, request_id: str) -> None:
         with self.operation_finished:
@@ -402,6 +491,10 @@ class SessionScheduler(SimpleScheduler[StagePayload, StagePayload]):
     def settle_operation(
         self, request_id: str, session_identity: SessionIdentity
     ) -> None:
+        self.close_on_shutdown(session_identity)
+        self.finish_operation(request_id)
+
+    def close_on_shutdown(self, session_identity: SessionIdentity) -> None:
         # Note (Junnan Li): stop skips a session whose hook is running; it is closed here.
         with self.session_table_lock:
             session = (
@@ -414,7 +507,6 @@ class SessionScheduler(SimpleScheduler[StagePayload, StagePayload]):
                 self.close_session(session_identity, session)
         else:
             pass
-        self.finish_operation(request_id)
 
     def run_batch(
         self, batch: list[IncomingMessage], loop: asyncio.AbstractEventLoop
