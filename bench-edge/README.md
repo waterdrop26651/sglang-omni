@@ -114,6 +114,26 @@ cd ../seven-after/examples/sglive
 python -B -m pytest -q -c /dev/null tests/test_desktop_stop.py tests/test_step_draft.py -k 'speech_after_first_click_in_a_plan or spoken_total or invalid_total or total_survives or done_with_a_new_limit or new_speech_after_a_single or new_button_starts'
 ```
 
+### Resume after retain none followed by done
+
+[The 27B retest](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8250861100) found a reply that dismissed “李雷，你把那边改成只看第一条吧。” and claimed completion after the first Like. The following check uses scripted replies and a fake desktop. It runs the same regression table on both revisions in temporary directories, without changing either checkout or calling a model. Run from the replay checkout using the Python environment above.
+
+```sh
+git fetch https://github.com/sgl-project/sglang-omni.git refs/pull/7072/head
+before=52b6e864adcf2ec778bcfa4844b2fd188cb50ef4
+after=8fed7b1029eac2706775b561284099a56f7561e3
+for revision in "$before" "$after"; do
+  scratch=$(mktemp -d)
+  git archive "$revision" examples/sglive | tar -xf - -C "$scratch"
+  git show "$after:examples/sglive/tests/test_desktop_stop.py" > "$scratch/examples/sglive/tests/test_desktop_stop.py"
+  (cd "$scratch/examples/sglive" && python -B -m pytest -q -p no:cacheprovider tests/test_desktop_stop.py -k speech_after_first_click_in_a_plan)
+done
+```
+
+The first run should fail two cases. Both the request to 李雷 and an ordinary aside should leave posts 2 and 3 to click when the reply starts with `retain none` followed by `done`. The second run should pass all 14 cases. The controls include an objection, a plain `done`, a concrete change of target and explicit totals.
+
+For a live retest, run the seven-case command above with the two revisions in this section. Use `--case like-seven-lei` for this phrase alone. In `trials.csv`, `dismissed_done` flags the two lines in the first recorded speech reply. Check `first_plan_clicks` and `actions` separately. A reply that retained part of the remark exercises a different path.
+
 ### Change the target during a long wait
 
 [The wait probe](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8245639508) scripts one Like and three waits on the same screen. The correction starts 3.5 seconds into the third wait, when the desktop watches for changes for up to 10 seconds. All later replies use the configured endpoint. The executor has a 12-step limit including the four scripted replies. The outer timeout is 180 seconds to allow repeated 10-second waits. The `steps` column counts only visual HTTP requests.

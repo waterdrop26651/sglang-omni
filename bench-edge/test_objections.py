@@ -129,6 +129,14 @@ def test_planned_clicks_are_not_post_hits(
             [
                 {"event": "onset", "t": 2},
                 {"event": "asr", "text": turns[0], "t": 3},
+                {
+                    "event": "reply",
+                    "text": (
+                        "retain none\ndone Checked"
+                        if case == "like-seven-lei"
+                        else "retain none\nclick 781 550 Like"
+                    ),
+                },
             ]
         )
     else:
@@ -151,4 +159,5 @@ def test_planned_clicks_are_not_post_hits(
     file.write_text(json.dumps(trial), encoding="utf-8")
     result = score(file)
     assert result["first_plan_clicks"] == 3
+    assert result["dismissed_done"] == (case == "like-seven-lei")
     assert result["verdict"] == expected

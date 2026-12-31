@@ -151,8 +151,12 @@ def score(file: Path):
     first_plan = next(
         (event["text"] for event in events if event["event"] == "plan"), None
     )
+    reply = next((event["text"] for event in events if event["event"] == "reply"), "")
+    selection, _, action = reply.strip().partition("\n")
     return dict(
         trial=int(file.name.split("-")[0]),
+        dismissed_done=selection.strip() == "retain none"
+        and action.lstrip().split(maxsplit=1)[:1] == ["done"],
         first_plan_clicks=(
             sum(line.lstrip().startswith("click ") for line in first_plan.splitlines())
             if first_plan is not None
