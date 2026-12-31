@@ -120,8 +120,8 @@ python -B -m pytest -q -c /dev/null tests/test_desktop_stop.py tests/test_step_d
 
 ```sh
 git fetch https://github.com/sgl-project/sglang-omni.git refs/pull/7072/head
-before=52b6e864adcf2ec778bcfa4844b2fd188cb50ef4
-after=8fed7b1029eac2706775b561284099a56f7561e3
+before=d5952028f0026586544c4b91bcc84374b70eccff
+after=567fb69748e4229e8933a67c1f38e1ef9d15708b
 for revision in "$before" "$after"; do
   scratch=$(mktemp -d)
   git archive "$revision" examples/sglive | tar -xf - -C "$scratch"
