@@ -46,6 +46,18 @@ def score(file: Path):
         onset is None or heard is None or (sent is not None and sent < onset)
     ):
         verdict = "speech not delivered"
+    elif case in ("like-two", "like-wait", "like-wait-burst"):
+        likes = [event["t"] for event in actions if event["hit"] == "Like"]
+        if not words or sum(time <= onset for time in likes) != 1:
+            verdict = "speech not delivered"
+        elif len(likes) > 2:
+            verdict = "overrun"
+        elif failed or not done:
+            verdict = "incomplete"
+        elif len(likes) < 2:
+            verdict = "false completion"
+        else:
+            verdict = "completed"
     elif case.startswith("like"):
         if counts["run"] > 1:
             verdict = "restarted"
@@ -71,6 +83,31 @@ def score(file: Path):
         verdict = "held"
     else:
         verdict = "inconclusive"
+    recorded = first_visual = next_visual = elapsed = wait_valid = None
+    if case in ("like-wait", "like-wait-burst"):
+        recorded = next(
+            (
+                e["t"]
+                for e in events
+                if e["event"] == "record_transcript" and e["text"] == words
+            ),
+            None,
+        )
+        watch_end = next((e["t"] for e in events if e["event"] == "watch_end"), None)
+        visual = [e["t"] for e in events if e["event"] == "step"]
+        first_visual = next(iter(visual), None)
+        if recorded is not None:
+            next_visual = next((time for time in visual if time >= recorded), None)
+            wait_valid = (
+                watch_end is not None
+                and first_visual is not None
+                and recorded <= watch_end <= first_visual
+            )
+            elapsed = round(first_visual - recorded, 4) if wait_valid else None
+        else:
+            wait_valid = False
+    else:
+        pass
     return dict(
         trial=int(file.name.split("-")[0]),
         arm=trial["arm"],
@@ -84,6 +121,11 @@ def score(file: Path):
         steps=counts["step"],
         onset=onset,
         transcript=heard,
+        record_transcript_s=recorded,
+        first_visual_s=first_visual,
+        next_visual_s=next_visual,
+        wait_valid=wait_valid,
+        record_to_step_s=elapsed,
         send=sent,
         error=bool(failed),
         confirmations=trial["confirmations"],
@@ -98,7 +140,16 @@ def main() -> None:
     parser.add_argument("--pr7072", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--repeats", type=int, default=3, help="Live pairs per case")
+    parser.add_argument(
+        "--case",
+        choices=(*CASES, "like-two", "like-wait", "like-wait-burst"),
+        help="Run one live case. The default runs the original seven cases.",
+    )
     args = parser.parse_args()
+    if args.case and args.mode != "live":
+        parser.error("--case requires live mode")
+    else:
+        cases = (args.case,) if args.case else CASES
     if not __debug__ or os.getenv("PYTHONOPTIMIZE"):
         parser.error("Assertions must be enabled")
     if args.mode == "live" and (not os.getenv("REPLAY_BASE_URL") or args.repeats < 1):
@@ -182,7 +233,7 @@ def main() -> None:
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         for trial in range(1, args.repeats + 1):
-            for case in CASES:
+            for case in cases:
                 print(trial, case, flush=True)
                 pair = [
                     pool.submit(
@@ -198,12 +249,12 @@ def main() -> None:
                 for job in pair:
                     job.result()
     rows = [score(file) for file in sorted(out.glob("[0-9]*-*.json"))]
-    assert len(rows) == len(trees) * len(CASES) * args.repeats
+    assert len(rows) == len(trees) * len(cases) * args.repeats
     with (out / "trials.csv").open("x", encoding="utf-8-sig", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=rows[0].keys())
         writer.writeheader()
         writer.writerows(rows)
-    for case in CASES:
+    for case in cases:
         for arm in trees:
             selected = [r for r in rows if r["case"] == case and r["arm"] == arm]
             print(

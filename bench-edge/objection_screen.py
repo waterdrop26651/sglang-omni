@@ -5,14 +5,19 @@ import io
 import json
 import os
 import sys
+from contextlib import ExitStack, aclosing
 from pathlib import Path
 from unittest.mock import patch
 
 import replay
 from PIL import Image, ImageDraw
 
+CORRECTION = "改一下，只点赞前两条，第三条不要点。"
 CASES = {
     "like-quiet": "",
+    "like-two": CORRECTION,
+    "like-wait": CORRECTION,
+    "like-wait-burst": CORRECTION,
     "like-zh": "它怎么又点错了",
     "like-en": "Look, it missed the heart again",
     "send-quiet": "",
@@ -27,9 +32,10 @@ TASKS = {
 
 
 class Screen(replay.Meeting):
-    def __init__(self, task: str) -> None:
+    def __init__(self, task: str, *, wait: bool = False) -> None:
         super().__init__()
         self.task = task
+        self.wait = wait
         self.buttons = (
             ["Like", "Like", "Like"] if task == "like" else ["Open draft", "Send"]
         )
@@ -76,17 +82,76 @@ class Screen(replay.Meeting):
         ):
             hit = self.buttons[i]
             self.choices.append(hit)
-            self.entered.set()
+            if not self.wait:
+                self.entered.set()
+            else:
+                pass
         self.record("act", action=action, hit=hit)
+
+
+def script_wait(screen: Screen, arm: str, scope: ExitStack) -> None:
+    executor = replay.executor.Executor
+    stream = executor.deltas
+    watch = executor.something_happens
+    replies = ["click", "wait", "wait", "wait"]
+
+    async def start(agent, *args, **kwargs):
+        if replies:
+            reply = replies.pop(0)
+            if reply == "click":
+                reply = (
+                    "click 640 420 Like"
+                    if agent.pixel_coordinates
+                    else "click 500 525 Like"
+                )
+            else:
+                pass
+            screen.record("scripted", text=reply)
+            yield reply + "\n"
+        elif not screen.entered.is_set():
+            raise RuntimeError("The third wait did not reach the scheduled correction")
+        else:
+            async with aclosing(stream(agent, *args, **kwargs)) as response:
+                async for chunk in response:
+                    yield chunk
+
+    async def watch_for_correction(agent, last, limit_s):
+        if limit_s == 10 and not screen.entered.is_set():
+            assert screen.choices == ["Like"] and not replies
+            screen.record("watch", limit_s=limit_s)
+            timer = asyncio.get_running_loop().call_later(3.5, screen.entered.set)
+            try:
+                return await watch(agent, last, limit_s)
+            finally:
+                timer.cancel()
+                screen.record("watch_end")
+        else:
+            return await watch(agent, last, limit_s)
+
+    scope.enter_context(patch.object(replay, "DESKTOP_TIMEOUT_S", 180))
+    scope.enter_context(patch.object(executor, "deltas", start))
+    scope.enter_context(
+        patch.object(executor, "something_happens", watch_for_correction)
+    )
+    if arm == "pr":
+        record = replay.routing.record_transcript
+
+        def observe(speech, text):
+            record(speech, text)
+            screen.record("record_transcript", text=text)
+
+        scope.enter_context(patch.object(replay.routing, "record_transcript", observe))
+    else:
+        pass
 
 
 async def run(arm, case):
     task = case.split("-")[0]
     words = CASES[case]
-    screen = Screen(task)
+    screen = Screen(task, wait=case in ("like-wait", "like-wait-burst"))
     replay.TASK = TASKS[task]
     replay.CASES[case] = (words,) if words else ()
-    replay.MAX_STEPS = 7
+    replay.MAX_STEPS = 12 if screen.wait else 7
     assert ("speech_in_steps" in replay.config.Settings.model_fields) == (arm == "pr")
     original = replay.executor.Executor.run
 
@@ -118,7 +183,16 @@ async def run(arm, case):
         patch.object(replay, "Meeting", return_value=screen),
         patch.object(replay, "Gateway", return_value=session),
         patch.object(replay.executor.Executor, "run", observe),
+        ExitStack() as scope,
     ):
+        if screen.wait:
+            script_wait(screen, arm, scope)
+            if case == "like-wait-burst":
+                scope.enter_context(patch.object(replay, "CHUNK_SECONDS", 0))
+            else:
+                pass
+        else:
+            pass
         result = await replay.run(case, "new" if arm == "pr" else "main")
     result.update(
         arm=arm,

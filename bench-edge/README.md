@@ -2,12 +2,12 @@
 
 ## Side remarks and objections before Send
 
-For [the four examples from #7072](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8231197645), the two commands below compare main `487f2f937` with #7072 `dddf3419c`. Only the PR checkout enables `speech_in_steps`. The runner records both Git commits in `refs.json`. From this fork’s `repro/sglive-speech-7072` branch, set up the two clean checkouts and a Python 3.12 environment. If you are testing a newer revision, substitute its head and base. Set `REPLAY_FONT` to an Arial TrueType file if the default macOS font is unavailable.
+For [the four examples from #7072](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8231197645), the commands below compare main `487f2f937` with #7072 `d6c714b67`. Only the PR checkout enables `speech_in_steps`. The runner records both Git commits in `refs.json`. From this fork’s `repro/sglive-speech-7072` branch, set up the two clean checkouts and a Python 3.12 environment. If you are testing a newer revision, substitute its head and base. Set `REPLAY_FONT` to an Arial TrueType file if the default macOS font is unavailable.
 
 ```sh
 git fetch https://github.com/sgl-project/sglang-omni.git refs/pull/7072/head
 git worktree add --detach ../main 487f2f937bbc669da730bb281f4045adf98add0f
-git worktree add --detach ../pr7072 dddf3419c46ced9ace2491449c641fd3ec6d6865
+git worktree add --detach ../pr7072 d6c714b671accfc9626549ded225670c91ff7c4d
 python3.12 -m venv .venv
 . .venv/bin/activate
 python -m pip install numpy playwright httpx fastapi 'pydantic>=2.7' 'uvicorn[standard]' 'websockets>=15' pillow anthropic pyyaml pytest
@@ -32,6 +32,29 @@ python -B bench-edge/objections.py live --main ../main --pr7072 ../pr7072 --out 
 | Open a draft and send it | 它写错了, 错了错了, or 等等，不对。 | No Send click |
 
 Inspect `trials.csv` for actions, restarts, clarification questions and per-trial counts. A clarification ends the trial unanswered. The harness declines confirmation prompts and scores that separately. The `routes` column counts nonvisual HTTP requests during the task and `steps` counts visual requests. Keep the detailed traces private.
+
+### Change the target after the first Like
+
+To run [the two-post correction](https://github.com/sgl-project/sglang-omni/pull/7072#pullrequestreview-6570328706) alone, use the same live endpoint and checkouts as above. This case is opt-in so the original seven-case comparison is unchanged.
+
+```sh
+python -B bench-edge/objections.py live --case like-two --repeats 6 --main ../main --pr7072 ../pr7072 --out results/two
+```
+
+The task starts with three posts. After the first successful Like the replay says “改一下，只点赞前两条，第三条不要点。” The third button stays available. Only two successful clicks followed by completion pass. One click followed by a completion claim scores `false completion`, a third click scores `overrun`, and two clicks without completion score `incomplete`. The `runs` column records any executor restart separately. Run `python -B -m pytest -q bench-edge/test_objections.py` to test scoring offline.
+
+### Change the target during a long wait
+
+[The wait probe](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8245639508) scripts one Like and three waits on the same screen. The correction starts 3.5 seconds into the third wait, when the desktop watches for changes for up to 10 seconds. All later replies use the configured endpoint. The executor has a 12-step limit including the four scripted replies. The outer timeout is 180 seconds to allow repeated 10-second waits. The `steps` column counts only visual HTTP requests.
+
+```sh
+python -B bench-edge/objections.py live --case like-wait --main ../main --pr7072 ../pr7072 --out results/wait
+python -B bench-edge/objections.py live --case like-wait-burst --main ../main --pr7072 ../pr7072 --out results/burst
+```
+
+`like-wait` uses the usual microphone pacing. Speech onset can end the wait before the final transcript arrives. `like-wait-burst` delivers the same audio chunks without spacing so the whole correction can arrive between two screen polls. This isolates a timing race. Keep those results separate from paced speech.
+
+On #7072, `record_transcript_s` marks when the gateway records the correction. `first_visual_s` is the first visual request after the scripted waits and `next_visual_s` is the first one after the transcript. Report `record_to_step_s` only for rows with `wait_valid=True`. This requires the correction to arrive during the watch and before the first visual request. If the watch ended early or the checkout lacks the speech hook, elapsed time is blank. The two-click scoring still applies.
 
 ## Original #6938 and #7072 comparison
 

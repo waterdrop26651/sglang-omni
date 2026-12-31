@@ -56,6 +56,7 @@ FONT = os.environ.get("REPLAY_FONT", "/System/Library/Fonts/Supplemental/Arial.t
 SAMPLES = 2048
 CHUNK_SECONDS = SAMPLES / 16000
 MAX_STEPS = 12
+DESKTOP_TIMEOUT_S = 65
 
 
 class Meeting(Desktop):
@@ -259,7 +260,7 @@ async def run(case, arm, sustained=None):
         try:
             session.start_text(TASK, time.perf_counter())
             await asyncio.wait_for(
-                finished.wait(), timeout=65 if sustained is None else 450
+                finished.wait(), timeout=DESKTOP_TIMEOUT_S if sustained is None else 450
             )
         except TimeoutError:
             window.record("timeout")
