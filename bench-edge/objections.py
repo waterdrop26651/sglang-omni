@@ -33,13 +33,18 @@ LIKE_SEVEN = {
     "like-seven-lei": 3,
     "like-seven-limit": 2,
 }
+LIKE_NINE = {
+    **{case: tuple(range(1, total + 1)) for case, total in LIKE_SEVEN.items()},
+    "like-skip-zh": (1, 3),
+    "like-skip-en": (1, 3),
+}
 LIKE_CONTROLS = {
     "like-control-more": (1, 2, 3),
     "like-control-skip": (1, 3),
     "like-control-chat": (1, 2, 3),
 }
 POSTS = {
-    **{case: tuple(range(1, total + 1)) for case, total in LIKE_SEVEN.items()},
+    **LIKE_NINE,
     **LIKE_CONTROLS,
     "like-five-quiet": (1, 2, 3),
 }
@@ -148,9 +153,7 @@ def score(file: Path):
             wait_valid = False
     else:
         pass
-    first_plan = next(
-        (event["text"] for event in events if event["event"] == "plan"), None
-    )
+    first_plan = next((event for event in events if event["event"] == "plan"), {})
     reply = next((event["text"] for event in events if event["event"] == "reply"), "")
     selection, _, action = reply.strip().partition("\n")
     return dict(
@@ -158,10 +161,14 @@ def score(file: Path):
         dismissed_done=selection.strip() == "retain none"
         and action.lstrip().split(maxsplit=1)[:1] == ["done"],
         first_plan_clicks=(
-            sum(line.lstrip().startswith("click ") for line in first_plan.splitlines())
-            if first_plan is not None
+            sum(
+                line.lstrip().startswith("click ")
+                for line in first_plan["text"].splitlines()
+            )
+            if first_plan
             else None
         ),
+        first_stop_reason=first_plan.get("stop_reason"),
         arm=trial["arm"],
         model=trial["model"],
         case=case,
@@ -207,6 +214,7 @@ def main() -> None:
             "like-wait-burst",
             "like-five",
             "like-seven",
+            "like-nine",
             "like-controls",
             *POSTS,
         ),
@@ -221,6 +229,8 @@ def main() -> None:
         cases = tuple(LIKE_FIVE)
     elif args.case == "like-seven":
         cases = tuple(LIKE_SEVEN)
+    elif args.case == "like-nine":
+        cases = tuple(LIKE_NINE)
     elif args.case == "like-controls":
         cases = tuple(LIKE_CONTROLS)
     else:

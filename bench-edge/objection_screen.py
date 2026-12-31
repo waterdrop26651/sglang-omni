@@ -23,6 +23,8 @@ CASES = {
     "like-five-quiet": "",
     "like-seven-lei": "李雷，你把那边改成只看第一条吧。",
     "like-seven-limit": "等下，点两条就够了。",
+    "like-skip-zh": "跳过下一条。",
+    "like-skip-en": "Skip the next item.",
     "like-control-more": "再点两条赞。",
     "like-control-skip": "跳过第二条，只再点赞第三条。",
     "like-control-chat": "我昨天收到了两条消息。",
@@ -216,7 +218,7 @@ def script_wait(screen: Screen, arm: str, scope: ExitStack) -> None:
 async def run(arm, case):
     task = case.split("-")[0]
     words = CASES[case]
-    if case.startswith(("like-five-", "like-seven-", "like-control-")):
+    if case.startswith(("like-five-", "like-seven-", "like-skip-", "like-control-")):
         screen = PostList()
     else:
         screen = Screen(task, wait=case in ("like-wait", "like-wait-burst"))
@@ -267,7 +269,9 @@ async def run(arm, case):
                             chunks.append(chunk)
                             yield chunk
                 finally:
-                    screen.record("plan", text="".join(chunks))
+                    screen.record(
+                        "plan", text="".join(chunks), stop_reason=agent.stop_reason
+                    )
 
             scope.enter_context(
                 patch.object(replay.executor.Executor, "deltas", observe_plan)

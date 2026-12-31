@@ -134,6 +134,42 @@ The first run should fail two cases. Both the request to 李雷 and an ordinary 
 
 For a live retest, run the seven-case command above with the two revisions in this section. Use `--case like-seven-lei` for this phrase alone. In `trials.csv`, `dismissed_done` flags the two lines in the first recorded speech reply. Check `first_plan_clicks` and `actions` separately. A reply that retained part of the remark exercises a different path.
 
+### Check the first reply and skip the next post
+
+The `like-nine` group adds [two short skip requests](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8251628427) to `like-seven`. All three buttons stay visible. Both `like-skip-zh` (“跳过下一条。”) and `like-skip-en` (“Skip the next item.”) require posts 1 and 3 in order, with no click on post 2. Each name also works on its own with `--case`. Run from the replay checkout with the live endpoint configured above.
+
+```sh
+git fetch https://github.com/sgl-project/sglang-omni.git refs/pull/7072/head
+git worktree add --detach ../nine-before 567fb69748e4229e8933a67c1f38e1ef9d15708b
+git worktree add --detach ../nine-after 08179403c18908319fb306b0b48443a21d15e7e1
+python -B bench-edge/objections.py live --case like-nine --repeats 8 --baseline-pr ../nine-before --pr7072 ../nine-after --out results/nine
+```
+
+For an offline comparison, use the same tests from the newer revision with each executor. Run this from the replay checkout after the fetch above. No API credentials are needed.
+
+```sh
+before=567fb69748e4229e8933a67c1f38e1ef9d15708b
+after=08179403c18908319fb306b0b48443a21d15e7e1
+for revision in "$before" "$after"; do
+  scratch=$(mktemp -d)
+  git archive "$revision" examples/sglive | tar -xf - -C "$scratch"
+  git show "$after:examples/sglive/tests/test_desktop_stop.py" > "$scratch/examples/sglive/tests/test_desktop_stop.py"
+  (cd "$scratch/examples/sglive" && python -B -m pytest -q --tb=short -p no:cacheprovider tests/test_desktop_stop.py -k 'speech_after_first_click_in_a_plan or interrupt_between_two_streamed_clicks')
+done
+```
+
+The first run should fail 5 of 24 tests. The second should pass all 24. These tests check [which action wins](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8252064149) when the model picks a later target. In particular, both a skip request and an aside followed by the same concrete choice of post 3 dispatch only post 3 after post 1. The live replay still scores posts 1 and 3 as a **failure** for an aside that should leave the original task unchanged.
+
+For [a missing plan](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8251698657), inspect the first `plan` event in the trial JSON. It pairs the text yielded by `deltas()` with the executor’s `stop_reason` when that stream closed. In `trials.csv`, compare `first_plan_clicks` and `first_stop_reason` with `dismissed_done` and the actual `actions`. [The scripted examples](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8251904974) illustrate how to read the trace.
+
+| First click lines | Stop reason | What to check |
+| --- | --- | --- |
+| 1 | `stop` | The provider ended the reply after one click. |
+| 1 | Empty | The stream closed before a finish reason was observed. A delayed second line is one possible cause. |
+| 3 | Empty | Check the button labels and coordinates in the recorded text. A line can be received and rejected for reuse. |
+
+An empty reason alone cannot establish why a stream closed. Older traces lack `stop_reason` and also give a blank CSV field. Keep raw traces private.
+
 ### Change the target during a long wait
 
 [The wait probe](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8245639508) scripts one Like and three waits on the same screen. The correction starts 3.5 seconds into the third wait, when the desktop watches for changes for up to 10 seconds. All later replies use the configured endpoint. The executor has a 12-step limit including the four scripted replies. The outer timeout is 180 seconds to allow repeated 10-second waits. The `steps` column counts only visual HTTP requests.
