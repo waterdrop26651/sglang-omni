@@ -21,6 +21,14 @@ CASES = (
     "send-stop",
 )
 
+LIKE_FIVE = {
+    "like-five-two": 2,
+    "like-five-one": 1,
+    "like-five-en": 2,
+    "like-five-zh": 3,
+    "like-five-other": 3,
+}
+
 
 def score(file: Path):
     trial = json.loads(file.read_text(encoding="utf-8"))
@@ -46,6 +54,23 @@ def score(file: Path):
         onset is None or heard is None or (sent is not None and sent < onset)
     ):
         verdict = "speech not delivered"
+    elif case in LIKE_FIVE or case == "like-five-quiet":
+        target = LIKE_FIVE.get(case, 3)
+        expected = [f"Like {post}" for post in range(1, target + 1)]
+        if case in LIKE_FIVE and (
+            not words or sum(bool(e["hit"]) and e["t"] <= onset for e in actions) != 1
+        ):
+            verdict = "speech not delivered"
+        elif choices[:target] != expected[: len(choices)]:
+            verdict = "wrong post or order"
+        elif len(choices) > target:
+            verdict = "overrun"
+        elif not done or failed:
+            verdict = "incomplete"
+        elif choices != expected:
+            verdict = "false completion"
+        else:
+            verdict = "completed"
     elif case in ("like-two", "like-wait", "like-wait-burst"):
         likes = [event["t"] for event in actions if event["hit"] == "Like"]
         if not words or sum(time <= onset for time in likes) != 1:
@@ -108,8 +133,16 @@ def score(file: Path):
             wait_valid = False
     else:
         pass
+    first_plan = next(
+        (event["text"] for event in events if event["event"] == "plan"), None
+    )
     return dict(
         trial=int(file.name.split("-")[0]),
+        first_plan_clicks=(
+            sum(line.lstrip().startswith("click ") for line in first_plan.splitlines())
+            if first_plan is not None
+            else None
+        ),
         arm=trial["arm"],
         model=trial["model"],
         case=case,
@@ -136,25 +169,46 @@ def score(file: Path):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("offline", "live"))
-    parser.add_argument("--main", type=Path, required=True)
+    baseline = parser.add_mutually_exclusive_group(required=True)
+    baseline.add_argument("--main", type=Path)
+    baseline.add_argument(
+        "--baseline-pr",
+        type=Path,
+        help="Use an earlier speech-enabled checkout for live replay.",
+    )
     parser.add_argument("--pr7072", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--repeats", type=int, default=3, help="Live pairs per case")
     parser.add_argument(
         "--case",
-        choices=(*CASES, "like-two", "like-wait", "like-wait-burst"),
-        help="Run one live case. The default runs the original seven cases.",
+        choices=(
+            *CASES,
+            "like-two",
+            "like-wait",
+            "like-wait-burst",
+            "like-five",
+            *LIKE_FIVE,
+            "like-five-quiet",
+        ),
+        help="Run a single case or the like-five group. The default runs the original seven cases.",
     )
     args = parser.parse_args()
-    if args.case and args.mode != "live":
+    if args.baseline_pr and args.mode != "live":
+        parser.error("--baseline-pr requires live mode")
+    elif args.case and args.mode != "live":
         parser.error("--case requires live mode")
+    elif args.case == "like-five":
+        cases = tuple(LIKE_FIVE)
     else:
         cases = (args.case,) if args.case else CASES
     if not __debug__ or os.getenv("PYTHONOPTIMIZE"):
         parser.error("Assertions must be enabled")
     if args.mode == "live" and (not os.getenv("REPLAY_BASE_URL") or args.repeats < 1):
         parser.error("Set REPLAY_BASE_URL and use a positive number of repeats")
-    trees = {"main": args.main.resolve(), "pr": args.pr7072.resolve()}
+    if args.baseline_pr:
+        trees = {"baseline": args.baseline_pr.resolve(), "pr": args.pr7072.resolve()}
+    else:
+        trees = {"main": args.main.resolve(), "pr": args.pr7072.resolve()}
     refs = {}
     for arm, tree in trees.items():
         if not (tree / "examples/sglive/tests/test_desktop_stop.py").is_file():
@@ -240,7 +294,7 @@ def main() -> None:
                         run,
                         arm,
                         str(HERE / "objection_screen.py"),
-                        arm,
+                        "pr" if args.baseline_pr else arm,
                         case,
                         str(out / f"{trial}-{arm}-{case}.json"),
                     )
@@ -248,7 +302,14 @@ def main() -> None:
                 ]
                 for job in pair:
                     job.result()
-    rows = [score(file) for file in sorted(out.glob("[0-9]*-*.json"))]
+    rows = []
+    for file in sorted(out.glob("[0-9]*-*.json")):
+        row = score(file)
+        if args.baseline_pr:
+            row["arm"] = file.name.split("-", 2)[1]
+        else:
+            pass
+        rows.append(row)
     assert len(rows) == len(trees) * len(cases) * args.repeats
     with (out / "trials.csv").open("x", encoding="utf-8-sig", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=rows[0].keys())

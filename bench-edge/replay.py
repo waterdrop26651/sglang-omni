@@ -246,8 +246,9 @@ async def run(case, arm, sustained=None):
 
         def remember(speech, answer):
             window.record("reply", text=answer, heard=speech.shown.copy())
-            save_revisions(speech, answer)
+            dismissed = save_revisions(speech, answer)
             window.record("remember", text=speech.corrections.copy())
+            return dismissed
 
         TaskSpeech.remember = remember
     with (

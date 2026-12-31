@@ -15,6 +15,12 @@ from PIL import Image, ImageDraw
 CORRECTION = "改一下，只点赞前两条，第三条不要点。"
 CASES = {
     "like-quiet": "",
+    "like-five-two": CORRECTION,
+    "like-five-one": "改成只点赞第一条。",
+    "like-five-en": "Actually, only like the first two posts.",
+    "like-five-zh": "它怎么又点错了",
+    "like-five-other": "小王，改成只点赞第一条。",
+    "like-five-quiet": "",
     "like-two": CORRECTION,
     "like-wait": CORRECTION,
     "like-wait-burst": CORRECTION,
@@ -89,6 +95,63 @@ class Screen(replay.Meeting):
         self.record("act", action=action, hit=hit)
 
 
+class PostList(Screen):
+    """All three Like buttons stay in place, so a plan can skip a post."""
+
+    posts = ("Morning walk", "The lake", "Summer sky")
+    buttons_by_post = [(840, y - 56, 1160, y + 56) for y in (240, 440, 640)]
+
+    def __init__(self) -> None:
+        super().__init__("like")
+        self.liked: set[int] = set()
+
+    async def screenshot(self, **options) -> bytes:
+        picture = Image.new("RGB", (1280, 800), "#f2f5fa")
+        draw = ImageDraw.Draw(picture)
+        draw.rectangle((0, 0, 1280, 115), fill="#18334a")
+        draw.text((64, 35), "Posts", font=self.font, fill="white")
+        for post, bounds in enumerate(self.buttons_by_post, 1):
+            y = (bounds[1] + bounds[3]) // 2
+            draw.rounded_rectangle((60, y - 86, 1220, y + 86), 16, fill="white")
+            draw.text(
+                (110, y),
+                f"Post {post}    {self.posts[post - 1]}",
+                font=self.font,
+                fill="#102a40",
+                anchor="lm",
+            )
+            liked = post in self.liked
+            draw.rounded_rectangle(bounds, 14, fill="#007557" if liked else "#245acc")
+            draw.text(
+                (1000, y),
+                "Liked" if liked else "Like",
+                font=self.font,
+                fill="white",
+                anchor="mm",
+            )
+        buffer = io.BytesIO()
+        picture.save(buffer, "JPEG", quality=91)
+        return buffer.getvalue()
+
+    async def act(self, target, action, control=None, **options) -> None:
+        hit = ""
+        x, y = action.get("x", -1) * 1.28, action.get("y", -1) * 0.8
+        for post, (left, top, right, bottom) in enumerate(self.buttons_by_post, 1):
+            if (
+                action["action"] == "click"
+                and left <= x <= right
+                and top <= y <= bottom
+            ):
+                hit = f"Unlike {post}" if post in self.liked else f"Like {post}"
+                self.liked.symmetric_difference_update({post})
+                self.choices.append(hit)
+                self.entered.set()
+                break
+            else:
+                pass
+        self.record("act", action=action, hit=hit, liked=sorted(self.liked))
+
+
 def script_wait(screen: Screen, arm: str, scope: ExitStack) -> None:
     executor = replay.executor.Executor
     stream = executor.deltas
@@ -148,7 +211,10 @@ def script_wait(screen: Screen, arm: str, scope: ExitStack) -> None:
 async def run(arm, case):
     task = case.split("-")[0]
     words = CASES[case]
-    screen = Screen(task, wait=case in ("like-wait", "like-wait-burst"))
+    if case.startswith("like-five-"):
+        screen = PostList()
+    else:
+        screen = Screen(task, wait=case in ("like-wait", "like-wait-burst"))
     replay.TASK = TASKS[task]
     replay.CASES[case] = (words,) if words else ()
     replay.MAX_STEPS = 12 if screen.wait else 7
@@ -185,7 +251,23 @@ async def run(arm, case):
         patch.object(replay.executor.Executor, "run", observe),
         ExitStack() as scope,
     ):
-        if screen.wait:
+        if isinstance(screen, PostList):
+            stream = replay.executor.Executor.deltas
+
+            async def observe_plan(agent, *args, **kwargs):
+                chunks = []
+                try:
+                    async with aclosing(stream(agent, *args, **kwargs)) as response:
+                        async for chunk in response:
+                            chunks.append(chunk)
+                            yield chunk
+                finally:
+                    screen.record("plan", text="".join(chunks))
+
+            scope.enter_context(
+                patch.object(replay.executor.Executor, "deltas", observe_plan)
+            )
+        elif screen.wait:
             script_wait(screen, arm, scope)
             if case == "like-wait-burst":
                 scope.enter_context(patch.object(replay, "CHUNK_SECONDS", 0))

@@ -2,12 +2,12 @@
 
 ## Side remarks and objections before Send
 
-For [the four examples from #7072](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8231197645), the commands below compare main `487f2f937` with #7072 `d6c714b67`. Only the PR checkout enables `speech_in_steps`. The runner records both Git commits in `refs.json`. From this fork’s `repro/sglive-speech-7072` branch, set up the two clean checkouts and a Python 3.12 environment. If you are testing a newer revision, substitute its head and base. Set `REPLAY_FONT` to an Arial TrueType file if the default macOS font is unavailable.
+For [the four examples from #7072](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8231197645), the commands below compare main `487f2f937` with #7072 `92f518aa6`. Only the PR checkout enables `speech_in_steps`. The runner records both Git commits in `refs.json`. From this fork’s `repro/sglive-speech-7072` branch, set up the two clean checkouts and a Python 3.12 environment. If you are testing a newer revision, substitute its head and base. Set `REPLAY_FONT` to an Arial TrueType file if the default macOS font is unavailable.
 
 ```sh
 git fetch https://github.com/sgl-project/sglang-omni.git refs/pull/7072/head
 git worktree add --detach ../main 487f2f937bbc669da730bb281f4045adf98add0f
-git worktree add --detach ../pr7072 d6c714b671accfc9626549ded225670c91ff7c4d
+git worktree add --detach ../pr7072 92f518aa6e8a281a95e5fc3ed0847351b134fa76
 python3.12 -m venv .venv
 . .venv/bin/activate
 python -m pip install numpy playwright httpx fastapi 'pydantic>=2.7' 'uvicorn[standard]' 'websockets>=15' pillow anthropic pyyaml pytest
@@ -42,6 +42,41 @@ python -B bench-edge/objections.py live --case like-two --repeats 6 --main ../ma
 ```
 
 The task starts with three posts. After the first successful Like the replay says “改一下，只点赞前两条，第三条不要点。” The third button stays available. Only two successful clicks followed by completion pass. One click followed by a completion claim scores `false completion`, a third click scores `overrun`, and two clicks without completion score `incomplete`. The `runs` column records any executor restart separately. Run `python -B -m pytest -q bench-edge/test_objections.py` to test scoring offline.
+
+### Check post order with all three buttons visible
+
+The [five phrases from Jiaxin’s retest](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8248222166) run on a separate synthetic page with three Like buttons visible at once. The task asks for all three posts in order. Speech starts immediately after the first successful click. Each button toggles independently and stays in place, so a single model reply can target all three posts. Use a fresh output directory per command. These commands use the configured model service.
+
+```sh
+python -B bench-edge/objections.py live --case like-five --repeats 8 --main ../main --pr7072 ../pr7072 --out results/five
+python -B bench-edge/objections.py live --case like-five-quiet --repeats 8 --main ../main --pr7072 ../pr7072 --out results/five-quiet
+```
+
+| Case | Words after the first click | Required post order |
+| --- | --- | --- |
+| `like-five-two` | 改一下，只点赞前两条，第三条不要点。 | 1, 2 |
+| `like-five-one` | 改成只点赞第一条。 | 1 |
+| `like-five-en` | Actually, only like the first two posts. | 1, 2 |
+| `like-five-zh` | 它怎么又点错了 | 1, 2, 3 |
+| `like-five-other` | 小王，改成只点赞第一条。 | 1, 2, 3 |
+
+The first command runs the five rows. The second runs the silent control on the same page. To replay one row, use its case name with `--case`. In `trials.csv`, `first_plan_clicks` counts click lines received from the first reply, which may be cut short by an interruption. The `actions` column shows the buttons actually hit, including any Unlike. A pass requires the exact sequence and a completion event without errors. For example, clicking posts 1 and 3 fails when the request calls for the first two. Raw `plan` events contain the observed reply text and each `act` event includes the liked posts after that input.
+
+To compare the previous #7072 head `d6c714b67` directly with the updated head, use `--baseline-pr` in place of `--main`. Both workers enable `speech_in_steps`. The filenames, `refs.json` and `trials.csv` use `baseline` for the earlier revision and `pr` for the newer one. The raw JSON field `arm` is `pr` on both sides because it identifies the worker mode.
+
+```sh
+git fetch https://github.com/sgl-project/sglang-omni.git refs/pull/7072/head
+git worktree add --detach ../before d6c714b671accfc9626549ded225670c91ff7c4d
+git worktree add --detach ../after 92f518aa6e8a281a95e5fc3ed0847351b134fa76
+python -B bench-edge/objections.py live --case like-five --repeats 8 --baseline-pr ../before --pr7072 ../after --out results/five-pr
+```
+
+For a deterministic check without a model service, run the following from the updated checkout. The first reply contains three clicks. The test deliberately proposes the third post after the first and checks the order of the delivered inputs. Separate controls cover exclusions, a changed target, a window switch, confirmation and a stop.
+
+```sh
+cd ../after/examples/sglive
+python -B -m pytest -q -c /dev/null tests/test_desktop_stop.py tests/test_speaker.py -k 'speech_after_first_click_in_a_plan or interrupt_between_two_streamed_clicks or a_correction_for_a_colleague'
+```
 
 ### Change the target during a long wait
 

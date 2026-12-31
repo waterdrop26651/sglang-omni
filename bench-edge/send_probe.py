@@ -182,6 +182,8 @@ def test_probe(monkeypatch: pytest.MonkeyPatch, timing: str, words: str) -> None
             assert row["sends"] == len(row["sent_at"])
             if timing == "confirmation_open":
                 assert transcripts and row["confirms"] == 1
+            elif ARM == "pr" and words == "小王，晚饭吃什么？":
+                assert transcripts and row["sent_at"] == ["transcribed"]
             elif words:
                 assert transcripts and (
                     judges

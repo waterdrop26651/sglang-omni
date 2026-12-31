@@ -82,3 +82,62 @@ def test_wait_timing(
     assert result["wait_valid"] == (elapsed is not None)
     assert result["record_to_step_s"] == elapsed
     assert result["next_visual_s"] == (first_step if first_step >= 4 else 5)
+
+
+@pytest.mark.parametrize(
+    ("case", "clicks", "expected"),
+    [
+        ("like-five-two", [1, 2], "completed"),
+        ("like-five-two", [1, 3], "wrong post or order"),
+        ("like-five-one", [1], "completed"),
+        ("like-five-one", [1, 2], "overrun"),
+        ("like-five-en", [1, 2], "completed"),
+        ("like-five-en", [1, 2, 3], "overrun"),
+        ("like-five-zh", [1, 3, 2], "wrong post or order"),
+        ("like-five-zh", [1, 2, 3], "completed"),
+        ("like-five-other", [1], "false completion"),
+        ("like-five-other", [1, 2, 3], "completed"),
+        ("like-five-quiet", [1, 2, 3], "completed"),
+    ],
+)
+def test_planned_clicks_are_not_post_hits(
+    tmp_path: Path, case: str, clicks: list[int], expected: str
+) -> None:
+    """Skipping the second post must fail even if the model planned every click."""
+    hits = [f"Like {post}" for post in clicks]
+    turns = [] if case == "like-five-quiet" else ["fixed transcript"]
+    events = [
+        {
+            "event": "plan",
+            "text": "\n".join(f"click 781 {y} Like" for y in (300, 550, 800)),
+        },
+        {"event": "act", "hit": hits[0], "t": 1},
+    ]
+    if turns:
+        events.extend(
+            [
+                {"event": "onset", "t": 2},
+                {"event": "asr", "text": turns[0], "t": 3},
+            ]
+        )
+    else:
+        pass
+    events.extend(
+        {"event": "act", "hit": hit, "t": 4 + i} for i, hit in enumerate(hits[1:])
+    )
+    events.append({"event": "done", "status": "completed", "t": 7})
+    trial = dict(
+        case=case,
+        arm="pr",
+        model="scripted",
+        turns=turns,
+        events=events,
+        choices=hits,
+        confirmations=0,
+        questions=0,
+    )
+    file = tmp_path / f"1-pr-{case}.json"
+    file.write_text(json.dumps(trial), encoding="utf-8")
+    result = score(file)
+    assert result["first_plan_clicks"] == 3
+    assert result["verdict"] == expected
