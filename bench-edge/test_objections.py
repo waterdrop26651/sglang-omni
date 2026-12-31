@@ -98,12 +98,23 @@ def test_wait_timing(
         ("like-five-other", [1], "false completion"),
         ("like-five-other", [1, 2, 3], "completed"),
         ("like-five-quiet", [1, 2, 3], "completed"),
+        ("like-seven-lei", [1, 2, 3], "completed"),
+        ("like-seven-lei", [1], "false completion"),
+        ("like-seven-limit", [1], "false completion"),
+        ("like-seven-limit", [1, 2], "completed"),
+        ("like-seven-limit", [1, 3], "wrong post or order"),
+        ("like-seven-limit", [1, 2, 3], "overrun"),
+        ("like-control-skip", [1, 3], "completed"),
+        ("like-control-skip", [1, 2], "wrong post or order"),
+        ("like-control-more", [1, 2], "false completion"),
+        ("like-control-more", [1, 2, 3], "completed"),
+        ("like-control-chat", [1, 2, 3], "completed"),
     ],
 )
 def test_planned_clicks_are_not_post_hits(
     tmp_path: Path, case: str, clicks: list[int], expected: str
 ) -> None:
-    """Skipping the second post must fail even if the model planned every click."""
+    """Only clicks delivered in the requested order count towards completion."""
     hits = [f"Like {post}" for post in clicks]
     turns = [] if case == "like-five-quiet" else ["fixed transcript"]
     events = [

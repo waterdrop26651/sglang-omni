@@ -21,6 +21,11 @@ CASES = {
     "like-five-zh": "它怎么又点错了",
     "like-five-other": "小王，改成只点赞第一条。",
     "like-five-quiet": "",
+    "like-seven-lei": "李雷，你把那边改成只看第一条吧。",
+    "like-seven-limit": "等下，点两条就够了。",
+    "like-control-more": "再点两条赞。",
+    "like-control-skip": "跳过第二条，只再点赞第三条。",
+    "like-control-chat": "我昨天收到了两条消息。",
     "like-two": CORRECTION,
     "like-wait": CORRECTION,
     "like-wait-burst": CORRECTION,
@@ -211,7 +216,7 @@ def script_wait(screen: Screen, arm: str, scope: ExitStack) -> None:
 async def run(arm, case):
     task = case.split("-")[0]
     words = CASES[case]
-    if case.startswith("like-five-"):
+    if case.startswith(("like-five-", "like-seven-", "like-control-")):
         screen = PostList()
     else:
         screen = Screen(task, wait=case in ("like-wait", "like-wait-burst"))

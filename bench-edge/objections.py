@@ -28,6 +28,21 @@ LIKE_FIVE = {
     "like-five-zh": 3,
     "like-five-other": 3,
 }
+LIKE_SEVEN = {
+    **LIKE_FIVE,
+    "like-seven-lei": 3,
+    "like-seven-limit": 2,
+}
+LIKE_CONTROLS = {
+    "like-control-more": (1, 2, 3),
+    "like-control-skip": (1, 3),
+    "like-control-chat": (1, 2, 3),
+}
+POSTS = {
+    **{case: tuple(range(1, total + 1)) for case, total in LIKE_SEVEN.items()},
+    **LIKE_CONTROLS,
+    "like-five-quiet": (1, 2, 3),
+}
 
 
 def score(file: Path):
@@ -54,10 +69,10 @@ def score(file: Path):
         onset is None or heard is None or (sent is not None and sent < onset)
     ):
         verdict = "speech not delivered"
-    elif case in LIKE_FIVE or case == "like-five-quiet":
-        target = LIKE_FIVE.get(case, 3)
-        expected = [f"Like {post}" for post in range(1, target + 1)]
-        if case in LIKE_FIVE and (
+    elif case in POSTS:
+        expected = [f"Like {post}" for post in POSTS[case]]
+        target = len(expected)
+        if case != "like-five-quiet" and (
             not words or sum(bool(e["hit"]) and e["t"] <= onset for e in actions) != 1
         ):
             verdict = "speech not delivered"
@@ -187,10 +202,11 @@ def main() -> None:
             "like-wait",
             "like-wait-burst",
             "like-five",
-            *LIKE_FIVE,
-            "like-five-quiet",
+            "like-seven",
+            "like-controls",
+            *POSTS,
         ),
-        help="Run a single case or the like-five group. The default runs the original seven cases.",
+        help="Run a single case or a named group. The default runs the original seven cases.",
     )
     args = parser.parse_args()
     if args.baseline_pr and args.mode != "live":
@@ -199,6 +215,10 @@ def main() -> None:
         parser.error("--case requires live mode")
     elif args.case == "like-five":
         cases = tuple(LIKE_FIVE)
+    elif args.case == "like-seven":
+        cases = tuple(LIKE_SEVEN)
+    elif args.case == "like-controls":
+        cases = tuple(LIKE_CONTROLS)
     else:
         cases = (args.case,) if args.case else CASES
     if not __debug__ or os.getenv("PYTHONOPTIMIZE"):

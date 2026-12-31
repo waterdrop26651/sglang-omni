@@ -78,6 +78,42 @@ cd ../after/examples/sglive
 python -B -m pytest -q -c /dev/null tests/test_desktop_stop.py tests/test_speaker.py -k 'speech_after_first_click_in_a_plan or interrupt_between_two_streamed_clicks or a_correction_for_a_colleague'
 ```
 
+### Check the seven spoken cases and three controls
+
+[The seven-case retest](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8249204065) uses all five phrases above plus the two rows below. All three posts stay visible. A correction giving a total includes the first Like, so “等下，点两条就够了。” requires exactly one more click. A request directed to someone else leaves the original three-post task in effect.
+
+| Added case | Words after the first click | Required post order |
+| --- | --- | --- |
+| `like-seven-lei` | 李雷，你把那边改成只看第一条吧。 | 1, 2, 3 |
+| `like-seven-limit` | 等下，点两条就够了。 | 1, 2 |
+
+Run the following controls separately. They check whether a request for two more posts, an explicit skip or a number in unrelated conversation gets mistaken for a new total.
+
+| Control | Words after the first click | Required post order |
+| --- | --- | --- |
+| `like-control-more` | 再点两条赞。 | 1, 2, 3 |
+| `like-control-skip` | 跳过第二条，只再点赞第三条。 | 1, 3 |
+| `like-control-chat` | 我昨天收到了两条消息。 | 1, 2, 3 |
+
+From the replay checkout, compare `92f518aa6` with the current PR head. Both commands use the live endpoint and record the exact checkouts in `refs.json`. Each group also accepts the individual case names above. Scoring uses dispatched clicks and completion events, so a model claiming two Likes after one click still fails.
+
+```sh
+git fetch https://github.com/sgl-project/sglang-omni.git refs/pull/7072/head
+git worktree add --detach ../seven-before 92f518aa6e8a281a95e5fc3ed0847351b134fa76
+git worktree add --detach ../seven-after 52b6e864adcf2ec778bcfa4844b2fd188cb50ef4
+python -B bench-edge/objections.py live --case like-seven --repeats 8 --baseline-pr ../seven-before --pr7072 ../seven-after --out results/seven
+python -B bench-edge/objections.py live --case like-controls --repeats 1 --baseline-pr ../seven-before --pr7072 ../seven-after --out results/controls
+```
+
+In a trace, check the `reply` event for a first line such as `retain ["verbatim quote"] total 2`. The number is the requested final count in the same ordered sequence. A model may omit the number. Check the dispatched post IDs in `actions` separately, even when a model reports success. The initial route is bypassed and `routes` counts requests during the task.
+
+For a model-free check of early completion, a missing plan and a change of button, run the following from the updated checkout. The tests also cover a model that repeats its incorrect completion claim after a recheck.
+
+```sh
+cd ../seven-after/examples/sglive
+python -B -m pytest -q -c /dev/null tests/test_desktop_stop.py tests/test_step_draft.py -k 'speech_after_first_click_in_a_plan or spoken_total or invalid_total or total_survives or done_with_a_new_limit or new_speech_after_a_single or new_button_starts'
+```
+
 ### Change the target during a long wait
 
 [The wait probe](https://github.com/sgl-project/sglang-omni/pull/7072#issuecomment-8245639508) scripts one Like and three waits on the same screen. The correction starts 3.5 seconds into the third wait, when the desktop watches for changes for up to 10 seconds. All later replies use the configured endpoint. The executor has a 12-step limit including the four scripted replies. The outer timeout is 180 seconds to allow repeated 10-second waits. The `steps` column counts only visual HTTP requests.
