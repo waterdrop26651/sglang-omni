@@ -64,7 +64,12 @@ def main() -> None:
             os.environ, PYTHONPATH=os.pathsep.join([str(app), str(app / "tests")])
         )
         if case == "check":
-            for key in ("REPLAY_BASE_URL", "EXECUTOR_API_KEY", "VISION_API_KEY"):
+            for key in (
+                "REPLAY_BASE_URL",
+                "REPLAY_MODEL",
+                "EXECUTOR_API_KEY",
+                "VISION_API_KEY",
+            ):
                 env.pop(key, None)
             for name in ("dense", "breath-correct"):
                 subprocess.run(

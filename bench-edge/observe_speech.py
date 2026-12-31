@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from gateway import config
 
-MODEL = "deepseek-flash"
+MODEL = os.environ.get("REPLAY_MODEL", "deepseek-flash")
 SERVICE = os.environ.get("REPLAY_BASE_URL", "https://replay.invalid/v1").rstrip("/")
 parts = urlsplit(SERVICE)
 if (
